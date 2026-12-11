@@ -1732,6 +1732,15 @@ impl Arena {
                 if a == b {
                     return Some(self.constant(1, Width::W8));
                 }
+                // CV FETCH index: `(zext(b) << k) == 0` for a 0/1 `b` is `b == 0`.
+                // The shift is only to pick a table slot; it is not a guest compare.
+                if cb == Some(0) {
+                    if let Some(b0) = self.boolean_shifted_zero(a) {
+                        let w = self.width(b0);
+                        let zero = self.constant(0, w);
+                        return Some(self.bin(BinOp::Eq, b0, zero));
+                    }
+                }
                 None
             }
 
@@ -1743,6 +1752,30 @@ impl Arena {
             }
 
             _ => None,
+        }
+    }
+
+    /// Peel `trunc(zext(b) << k)` when `b` is 0/1, so `(that) == 0` is `b == 0`.
+    fn boolean_shifted_zero(&mut self, mut r: Ref) -> Option<Ref> {
+        loop {
+            match *self.op(r) {
+                Op::Trunc(inner) | Op::Zext(inner) => r = inner,
+                Op::Bin(BinOp::Shl, v, sh) => {
+                    let c = self.as_const(sh)?;
+                    if c == 0 || c >= 64 {
+                        return None;
+                    }
+                    if self.known_zero(v) | 1 != u64::MAX {
+                        return None;
+                    }
+                    r = v;
+                    while let Op::Trunc(inner) | Op::Zext(inner) = *self.op(r) {
+                        r = inner;
+                    }
+                    return Some(r);
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -2242,6 +2275,25 @@ mod tests {
 
     fn sym(a: &mut Arena, name: Reg) -> Ref {
         a.init_reg(name)
+    }
+
+    /// CV FETCH index: `(zext(eq) << 6) == 0` is `eq == 0`.
+    #[test]
+    fn a_boolean_shifted_left_then_tested_is_the_boolean() {
+        let mut a = Arena::new();
+        let x = a.init_reg(Reg::Rax);
+        let y = a.constant(0x1d4c0, Width::W32);
+        let xt = a.trunc(x, Width::W32);
+        let eq = a.bin(BinOp::Ult, xt, y);
+        let z = a.zext(eq, Width::W64);
+        let six = a.constant(6, Width::W64);
+        let sh = a.bin(BinOp::Shl, z, six);
+        let t = a.trunc(sh, Width::W32);
+        let zero32 = a.constant(0, Width::W32);
+        let got = a.bin(BinOp::Eq, t, zero32);
+        let zero8 = a.constant(0, Width::W8);
+        let want = a.bin(BinOp::Eq, eq, zero8);
+        assert_eq!(got, want, "got {}", render(&a, got, 12));
     }
 
     /// Nodes are hash-consed, so a load must carry the memory generation to
