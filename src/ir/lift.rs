@@ -1508,9 +1508,9 @@ impl<'a> Emulator<'a> {
     }
 
     /// CV VM_EXIT restores the machine GPRs/flags then `ret`. A guest CALL is
-    /// also a `ret`, but to an IAT slot or a native/VM trampoline, without this
-    /// teardown. Shape: a run of `pop r64` covering every GPR except RSP,
-    /// then one or more `popfq`, immediately before `ip`.
+    /// also a `ret`, but to an IAT slot or a native trampoline, without this
+    /// teardown. Shape: `pop r64` of every GPR except RSP, then two `popfq`.
+    /// A single `popfq` is the CALL prologue, not VM_EXIT.
     fn ret_after_ctx_teardown(&self, ip: u64) -> bool {
         const NEED: [Reg; 15] = [
             Reg::Rax,
@@ -1559,7 +1559,7 @@ impl<'a> Emulator<'a> {
                 _ => break,
             }
         }
-        popfq >= 1 && NEED.iter().all(|r| pops.contains(r))
+        popfq >= 2 && NEED.iter().all(|r| pops.contains(r))
     }
 
     /// `dest` of a `ret`/`jmp [mem]` is a guest CALL: IAT slot, or executable
@@ -3716,6 +3716,29 @@ mod cv_ret_tests {
             "got {stop:?}"
         );
         assert!(emu.events.iter().all(|e| !matches!(e, Event::Call { .. })));
+    }
+
+    #[test]
+    fn a_ret_after_one_popfq_is_a_guest_call() {
+        // Same GPR pops as VM_EXIT, but only one popfq: CALL prologue.
+        let mut code = TEARDOWN.to_vec();
+        let i = code.iter().position(|&b| b == 0x9d).unwrap();
+        code.remove(i);
+        let pe = pe_with(&code);
+        let mut emu = Emulator::new(&pe, STACK);
+        seed_stack(&mut emu, 20);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        // 15 GPR pops + 1 popfq then ret pops dest.
+        let dest_addr = sp.wrapping_add(16 * 8);
+        let dest = emu.arena.constant(START, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, dest_addr, dest, Width::W64);
+        let stop = emu.run(START, 64);
+        assert!(
+            emu.events.iter().any(|e| matches!(e, Event::Call { .. })),
+            "one popfq must be a Call, got {stop:?}"
+        );
     }
 
     #[test]
