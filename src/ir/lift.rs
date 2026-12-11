@@ -1400,6 +1400,141 @@ impl<'a> Emulator<'a> {
         self.trace.iter().skip(skip).copied().collect()
     }
 
+    /// CV VM_EXIT restores the machine GPRs/flags then `ret`. A guest CALL is
+    /// also a `ret`, but to an IAT slot or a native/VM trampoline, without this
+    /// teardown. Shape: a run of `pop r64` covering every GPR except RSP,
+    /// then one or more `popfq`, immediately before `ip`.
+    fn ret_after_ctx_teardown(&self, ip: u64) -> bool {
+        const NEED: [Reg; 15] = [
+            Reg::Rax,
+            Reg::Rcx,
+            Reg::Rdx,
+            Reg::Rbx,
+            Reg::Rbp,
+            Reg::Rsi,
+            Reg::Rdi,
+            Reg::R8,
+            Reg::R9,
+            Reg::R10,
+            Reg::R11,
+            Reg::R12,
+            Reg::R13,
+            Reg::R14,
+            Reg::R15,
+        ];
+        let mut pops: HashSet<Reg> = HashSet::new();
+        let mut popfq = 0u32;
+        let mut saw_pop = false;
+        for &site in self.trace.iter().rev() {
+            if site == ip {
+                continue;
+            }
+            let Some(inst) = disasm::decode_at(self.pe, site) else {
+                break;
+            };
+            match inst.mnemonic() {
+                Mnemonic::Popfq => {
+                    if saw_pop {
+                        break;
+                    }
+                    popfq += 1;
+                }
+                Mnemonic::Pop => {
+                    saw_pop = true;
+                    let Some((r, _, w)) = decode_reg(inst.op0_register()) else {
+                        return false;
+                    };
+                    if w != Width::W64 || r == Reg::Rsp {
+                        return false;
+                    }
+                    pops.insert(r);
+                }
+                _ => break,
+            }
+        }
+        popfq >= 1 && NEED.iter().all(|r| pops.contains(r))
+    }
+
+    /// `dest` of a `ret`/`jmp [mem]` is a guest CALL: IAT slot, or executable
+    /// code that is not a VM handler. Mid-VM `ret` to another handler is not.
+    fn is_guest_ret_callee(&self, dest: Ref) -> bool {
+        if self.iat_slot_of(dest).is_some() {
+            return true;
+        }
+        let Some(t) = self.arena.as_const(dest) else {
+            return false;
+        };
+        self.pe.is_executable(t) && !self.in_vm(t)
+    }
+
+    fn iat_slot_of(&self, dest: Ref) -> Option<u64> {
+        if let Some(c) = self.arena.as_const(dest) {
+            if self.import_slots.contains(&c) {
+                return Some(c);
+            }
+        }
+        if let Op::Load(addr, _) = self.arena.op(dest) {
+            if let Some(slot) = self.arena.as_const(*addr) {
+                if self.import_slots.contains(&slot) {
+                    return Some(slot);
+                }
+            }
+        }
+        None
+    }
+
+    /// Record a guest CALL transferred by `ret`, then resume at the next TOS
+    /// (the planted VM continuation).
+    fn guest_call_via_ret(&mut self, ip: u64, dest: Ref) -> Step {
+        let dest = self.substitute(dest);
+        let slot = self.iat_slot_of(dest);
+        let target_va = self.arena.as_const(dest).filter(|&t| {
+            slot.is_none() && self.pe.is_executable(t) && !self.in_vm(t)
+        });
+        let rsp = self.state.concrete_rsp(&self.arena);
+        let args = self.call_arguments();
+        let ret = self.clobber_call();
+        self.events.push(Event::Call {
+            target: target_va.map(|t| self.arena.constant(t, Width::W64)),
+            site: ip,
+            rsp,
+            import_slot: slot,
+            args,
+            ret,
+        });
+        if slot.is_some_and(|s| self.noreturn_slots.contains(&s))
+            || target_va.is_some_and(|t| callee_never_returns(self.pe, t))
+        {
+            return Step::Stopped(Stop::NoReturn { site: ip });
+        }
+        let resume = self.pop(Width::W64, ip);
+        let resume = self.substitute(resume);
+        if let Some(t) = self.arena.as_const(resume) {
+            if self.in_vm(t) {
+                self.dispatches.push((ip, t));
+                if self.stop_on_revisit {
+                    let vip = self.vip_at_entry(t);
+                    let progressed = self.guest_event_count() > self.events_at_block_entry;
+                    if progressed && self.block_entries.contains(&(t, vip)) {
+                        return Step::Stopped(Stop::Backedge {
+                            site: ip,
+                            target: t,
+                            vip,
+                        });
+                    }
+                }
+                return Step::Next(t);
+            }
+            if self.pe.is_executable(t) {
+                return Step::Next(t);
+            }
+        }
+        Step::Stopped(Stop::Return {
+            site: ip,
+            dest: resume,
+        })
+    }
+
     pub fn step(&mut self, ip: u64) -> Step {
         let Some(inst) = disasm::decode_at(self.pe, ip) else {
             return Step::Stopped(Stop::Unreadable { site: ip });
@@ -1981,14 +2116,36 @@ impl<'a> Emulator<'a> {
             M::Ret => {
                 let dest = self.pop(Width::W64, ip);
                 if inst.op_count() > 0 {
-                    if let Some(imm) = Width::from_bytes(1) {
-                        let _ = imm;
-                    }
                     let n = inst.immediate16() as u64;
                     let sp = self.state.reg(Reg::Rsp);
                     let k = self.arena.constant(n, Width::W64);
                     let sp = self.arena.bin(BinOp::Add, sp, k);
                     self.state.set_reg(Reg::Rsp, sp);
+                }
+                let dest = self.substitute(dest);
+                if self.ret_after_ctx_teardown(ip) {
+                    return Step::Stopped(Stop::Return { site: ip, dest });
+                }
+                if let Some(t) = self.arena.as_const(dest) {
+                    if self.in_vm(t) {
+                        self.dispatches.push((ip, t));
+                        if self.stop_on_revisit {
+                            let vip = self.vip_at_entry(t);
+                            let progressed =
+                                self.guest_event_count() > self.events_at_block_entry;
+                            if progressed && self.block_entries.contains(&(t, vip)) {
+                                return Step::Stopped(Stop::Backedge {
+                                    site: ip,
+                                    target: t,
+                                    vip,
+                                });
+                            }
+                        }
+                        return Step::Next(t);
+                    }
+                }
+                if self.is_guest_ret_callee(dest) {
+                    return self.guest_call_via_ret(ip, dest);
                 }
                 Step::Stopped(Stop::Return { site: ip, dest })
             }
@@ -3366,6 +3523,94 @@ mod deadline_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cv_ret_tests {
+    use super::*;
+    use crate::binary::pe::{PeFile, Section};
+
+    const IMAGE_BASE: u64 = 0x0001_4000_0000;
+    const START: u64 = IMAGE_BASE + 0x1000;
+    const STACK: u64 = 0x7fff_ffff_0000;
+
+    fn pe_with(code: &[u8]) -> PeFile {
+        let mut data = vec![0u8; 0x400];
+        data[0x200..0x200 + code.len()].copy_from_slice(code);
+        PeFile {
+            data,
+            image_base: IMAGE_BASE,
+            entry_point_rva: 0x1000,
+            size_of_image: 0x2000,
+            sections: vec![Section {
+                name: ".text".into(),
+                virtual_address: 0x1000,
+                virtual_size: 0x100,
+                raw_address: 0x200,
+                raw_size: 0x100,
+                characteristics: 0x2000_0000,
+            }],
+            opt_header_offset: 0,
+            section_table_offset: 0,
+            file_alignment: 0x200,
+            section_alignment: 0x1000,
+            size_of_headers: 0x200,
+            loader_bound: Vec::new(),
+        }
+    }
+
+    /// pop r8..r15, rdi, rsi, rbp, rbx, rdx, rcx, rax, popfq, popfq, retn 0
+    const TEARDOWN: &[u8] = &[
+        0x41, 0x58, 0x41, 0x59, 0x41, 0x5a, 0x41, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e,
+        0x41, 0x5f, 0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58, 0x9d, 0x9d, 0xc2, 0x00, 0x00,
+    ];
+
+    fn seed_stack(emu: &mut Emulator, n_qwords: u64) {
+        let rsp = emu.state.reg(Reg::Rsp);
+        let Some(sp) = emu.arena.as_const(rsp) else {
+            panic!("rsp not concrete");
+        };
+        for i in 0..n_qwords {
+            let addr = sp.wrapping_add(i * 8);
+            let v = emu.arena.constant(0x1111_0000 + i, Width::W64);
+            emu.state.store_concrete(&emu.arena, addr, v, Width::W64);
+        }
+    }
+
+    #[test]
+    fn a_ret_after_full_gpr_teardown_is_a_return() {
+        let pe = pe_with(TEARDOWN);
+        let mut emu = Emulator::new(&pe, STACK);
+        seed_stack(&mut emu, 20);
+        let stop = emu.run(START, 64);
+        assert!(
+            matches!(stop, Stop::Return { site, .. } if site == START + TEARDOWN.len() as u64 - 3),
+            "got {stop:?}"
+        );
+        assert!(emu.events.iter().all(|e| !matches!(e, Event::Call { .. })));
+    }
+
+    #[test]
+    fn a_bare_ret_to_executable_text_is_a_guest_call() {
+        // retn 0; dest on the stack is START itself (executable, not in .tvm0).
+        let pe = pe_with(&[0xc2, 0x00, 0x00, 0x90]);
+        let mut emu = Emulator::new(&pe, STACK);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        let dest = emu.arena.constant(START, Width::W64);
+        emu.state.store_concrete(&emu.arena, sp, dest, Width::W64);
+        let resume = emu.arena.constant(START + 3, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, sp.wrapping_add(8), resume, Width::W64);
+        let _ = emu.run(START, 8);
+        assert!(
+            emu.events
+                .iter()
+                .any(|e| matches!(e, Event::Call { site, .. } if *site == START)),
+            "bare ret to executable dest must be a Call"
+        );
+    }
+}
+
 
 #[cfg(test)]
 mod vip_slot_tests {
