@@ -342,9 +342,18 @@ pub struct Emulator<'a> {
     /// Diagnostic: why the last context search failed, as
     /// (found a plausible RSP slot, best InitReg score seen).
     pub ctx_miss: Option<(bool, usize)>,
-    /// Cached candidate base of the guest register image. Later searches may replace
-    /// it when the VM relocates the live image.
     pub guest_ctx: Option<u64>,
+    /// CV interpreter window (first-handler RBP in the VM section). Distinct
+    /// from [`Self::guest_ctx`] (TVM 16-GPR image). Unwritten CTX bytes fold
+    /// from the PE only while [`Self::cv_ctx_pe_fold`] is set.
+    pub cv_ctx_base: Option<u64>,
+    pub cv_ctx_size: Option<u64>,
+    /// Closed by FETCH `jmp [table + idx*8]` after `shl 3`; re-opened when RIP
+    /// re-enters the VM section (nested wrapper / CTX init).
+    cv_ctx_pe_fold: bool,
+    cv_in_vm: bool,
+    /// Last shift was `shl r, 3` (opcode index → table slot).
+    cv_saw_shl3: bool,
     /// Whether reaching an already-recovered block entry stops evaluation.
     pub stop_on_revisit: bool,
     /// Identities of already-recovered blocks, as (handler, VIP) pairs. Reaching one again is a loop back edge. The VIP component is essential: Tencent VM shares handlers, so the same `.tvm0` address is entered many times at different points in the bytecode program.
@@ -445,6 +454,11 @@ impl<'a> Emulator<'a> {
             pins: Vec::new(),
             ctx_miss: None,
             guest_ctx: None,
+            cv_ctx_base: None,
+            cv_ctx_size: None,
+            cv_ctx_pe_fold: true,
+            cv_in_vm: false,
+            cv_saw_shl3: false,
             stop_on_revisit: true,
             block_entries: std::collections::HashSet::new(),
             events_at_block_entry: 0,
@@ -474,6 +488,87 @@ impl<'a> Emulator<'a> {
 
     pub fn in_vm(&self, va: u64) -> bool {
         (self.vm_range.0..self.vm_range.1).contains(&va)
+    }
+
+    fn in_cv_ctx(&self, addr: u64) -> bool {
+        let (Some(base), Some(size)) = (self.cv_ctx_base, self.cv_ctx_size) else {
+            return false;
+        };
+        addr.wrapping_sub(base) < size
+    }
+
+    /// Packed `jmp rel32` into the VM section: a FETCH/dispatch stub.
+    fn cv_packed_jmp_stub(&self, addr: u64) -> bool {
+        let Some(b) = self.pe.read_va(addr, 5) else {
+            return false;
+        };
+        if b.len() != 5 || b[0] != 0xe9 {
+            return false;
+        }
+        let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64;
+        let dest = addr.wrapping_add(5).wrapping_add(rel as u64);
+        self.in_vm(dest)
+    }
+
+    fn cv_table_base_rva_at(&self, base: u64) -> Option<u64> {
+        let raw = self.pe.read_u64(base.wrapping_add(8))?;
+        if raw == 0 || raw >= self.pe.size_of_image as u64 {
+            return None;
+        }
+        let va = self.pe.image_base.wrapping_add(raw);
+        self.in_vm(va).then_some(raw)
+    }
+
+    /// Interpreter window: RBP in the VM section, qword at +8 is an unrebased
+    /// handler-table RVA, window ends at consecutive packed `e9` stubs.
+    fn measure_cv_ctx(&self, base: u64) -> Option<u64> {
+        if !self.in_vm(base) {
+            return None;
+        }
+        let _ = self.cv_table_base_rva_at(base)?;
+        let mut off = 0x10u64;
+        while off < 0x800 {
+            let addr = base.wrapping_add(off);
+            if !self.in_vm(addr) {
+                break;
+            }
+            if self.cv_packed_jmp_stub(addr) && self.cv_packed_jmp_stub(addr.wrapping_add(5)) {
+                return (off >= 0x20 && off <= 0x800).then_some(off);
+            }
+            off += 1;
+        }
+        None
+    }
+
+    fn observe_cv_ctx(&mut self) {
+        if self.cv_ctx_base.is_some() {
+            return;
+        }
+        let Some(rbp) = self.arena.as_const(self.state.reg(Reg::Rbp)) else {
+            return;
+        };
+        let Some(size) = self.measure_cv_ctx(rbp) else {
+            return;
+        };
+        self.cv_ctx_base = Some(rbp);
+        self.cv_ctx_size = Some(size);
+        self.reclassify_events();
+    }
+
+    /// `shl idx, 3` then `jmp [table + idx*8]`. Table is in the VM section
+    /// outside the CTX window.
+    fn is_cv_bytecode_fetch(&self, slot: u64) -> bool {
+        self.cv_saw_shl3 && slot & 7 == 0 && self.in_vm(slot) && !self.in_cv_ctx(slot)
+    }
+
+    fn handler_table_target(&mut self, slot: u64) -> Option<u64> {
+        if let Some(t) = self.read_const_qword(slot) {
+            if self.in_vm(t) {
+                return Some(t);
+            }
+        }
+        let t = self.pe.read_u64(slot)?;
+        self.in_vm(t).then_some(t)
     }
 
     /// Read a fully-constant qword out of the abstract memory.
@@ -976,20 +1071,25 @@ impl<'a> Emulator<'a> {
     fn load(&mut self, addr: Ref, width: Width, site: u64) -> Ref {
         let addr = self.substitute(addr);
         if let Some(a) = self.arena.as_const(addr) {
-            // Do not fold a read from a writable section. The loader or runtime may write a different value there before the code runs, so the file content is a placeholder rather than the real value.
             let writable = self.pe.is_writable(a);
-            // BSS (uninitialized data) is an exception: it is in a writable section but is zero-initialized by the loader, so we can fold it to zero at load time.
             let is_bss = self.pe.is_bss(a);
-            // An IAT slot is not writable by its section bits but *is* rewritten by the
-            // loader, so it must be refused for the same reason a `.data` global is.
             let bound = self.pe.is_loader_bound(a, width.bytes() as u64);
+            let ctx = self.in_cv_ctx(a);
+            let table = self.in_vm(a) && !ctx;
+            let ctx_pe = ctx && self.cv_ctx_pe_fold;
             let pe = self.pe;
             let arena = &mut self.arena;
             let img = |x: u64| pe.image_u8(x);
-            // Fold if: (not writable OR is BSS) AND not loader-bound
-            // BSS is writable but we know it's zero at load time
-            if (!writable || is_bss) && !bound {
+            // Handler table always folds. CTX PE placeholder only during init;
+            // after FETCH, unwritten CTX stays symbolic so latch 0/1 is not the
+            // file zero.
+            if ((!writable || is_bss) && !bound) || table || ctx_pe {
                 if let Some(v) = self.state.load_concrete(arena, a, width, img) {
+                    return v;
+                }
+            } else if ctx {
+                let empty = |_: u64| None;
+                if let Some(v) = self.state.load_concrete(arena, a, width, empty) {
                     return v;
                 }
             }
@@ -1098,11 +1198,18 @@ impl<'a> Emulator<'a> {
     /// image, under the same rule the concrete load path applies: never fold a read
     /// from a section the loader or the runtime may have rewritten.
     fn image_load(&mut self, addr: u64, width: Width) -> Option<Ref> {
-        let is_bss = self.pe.is_bss(addr);
-        if self.pe.is_writable(addr) && !is_bss {
+        if self.pe.is_loader_bound(addr, width.bytes() as u64) {
             return None;
         }
-        if self.pe.is_loader_bound(addr, width.bytes() as u64) {
+        let ctx = self.in_cv_ctx(addr);
+        let table = self.in_vm(addr) && !ctx;
+        let ctx_pe = ctx && self.cv_ctx_pe_fold;
+        let is_bss = self.pe.is_bss(addr);
+        if self.pe.is_writable(addr) && !is_bss && !table && !ctx_pe {
+            if ctx {
+                let empty = |_: u64| None;
+                return self.state.load_concrete(&mut self.arena, addr, width, empty);
+            }
             return None;
         }
         let pe = self.pe;
@@ -1544,6 +1651,16 @@ impl<'a> Emulator<'a> {
             self.trace.pop_front();
         }
         self.trace.push_back(ip);
+        let now_vm = self.in_vm(ip);
+        if now_vm && !self.cv_in_vm {
+            self.cv_ctx_pe_fold = true;
+            self.cv_saw_shl3 = false;
+            self.observe_cv_ctx();
+        }
+        self.cv_in_vm = now_vm;
+        if now_vm {
+            self.observe_cv_ctx();
+        }
         let next = inst.next_ip();
 
         use Mnemonic as M;
@@ -1774,6 +1891,9 @@ impl<'a> Emulator<'a> {
                     }
                 }
                 self.write_op(&inst, 0, r);
+                if op == BinOp::Shl && self.arena.as_const(cnt) == Some(3) {
+                    self.cv_saw_shl3 = true;
+                }
                 Step::Next(next)
             }
             M::Bswap => {
@@ -1970,57 +2090,66 @@ impl<'a> Emulator<'a> {
                 if let Some(t) = disasm::direct_target(&inst) {
                     return Step::Next(t);
                 }
-                // A tail call through the IAT: `jmp qword ptr [slot]`
-                // The callee returns straight to caller, so this is the last instruction of the guest func
+                // CV plants a callee then `jmp [IAT]` the same way it uses `ret`.
+                // Not a function end unless CTX teardown preceded this transfer.
+                if inst.op_kind(0) == OpKind::Memory {
+                    let slot_addr = self.mem_address(&inst);
+                    let slot_addr = self.substitute(slot_addr);
+                    if let Some(slot) = self.arena.as_const(slot_addr) {
+                        if is_iat_tail_call(slot, &self.import_slots) {
+                            if self.ret_after_ctx_teardown(ip) {
+                                let dest = self.load(slot_addr, Width::W64, ip);
+                                return Step::Stopped(Stop::Return { site: ip, dest });
+                            }
+                            let dest = self.arena.load(slot_addr, Width::W64);
+                            return self.guest_call_via_ret(ip, dest);
+                        }
+                    }
+                }
                 if inst.op_kind(0) == OpKind::Memory {
                     let slot_addr = self.mem_address(&inst);
                     if let Some(slot) = self.arena.as_const(slot_addr) {
-                        if is_iat_tail_call(slot, &self.import_slots) {
-                            let rsp = self.state.concrete_rsp(&self.arena);
-                            let args = self.call_arguments();
-                            // Before the push, so the event can name the opaque.
-                            let ret = self.clobber_call();
-                            self.events.push(Event::Call {
-                                target: None,
-                                site: ip,
-                                rsp,
-                                import_slot: Some(slot),
-                                args,
-                                ret,
-                            });
-                            if self.noreturn_slots.contains(&slot) {
-                                return Step::Stopped(Stop::NoReturn { site: ip });
-                            }
-                            let dest = self.pop(Width::W64, ip);
-                            return Step::Stopped(Stop::Return { site: ip, dest });
+                        if self.is_cv_bytecode_fetch(slot) {
+                            self.cv_ctx_pe_fold = false;
+                            self.cv_saw_shl3 = false;
                         }
                     }
                 }
                 let dest = self.read_op(&inst, 0);
                 let dest = self.substitute(dest);
-                match self.arena.as_const(dest) {
-                    Some(t) => {
-                        // A resolved indirect jump is a VM handler transition.
-                        self.dispatches.push((ip, t));
-                        // Reaching the identity of an already-recovered block
-                        // closes a loop. Stopping keeps cost linear in the
-                        // number of distinct blocks; continuing would unroll the
-                        // loop once per iteration.
-                        if self.stop_on_revisit {
-                            let vip = self.vip_at_entry(t);
-                            let progressed = self.guest_event_count() > self.events_at_block_entry;
-                            if progressed && self.block_entries.contains(&(t, vip)) {
-                                return Step::Stopped(Stop::Backedge {
-                                    site: ip,
-                                    target: t,
-                                    vip,
-                                });
+                if let Some(t) = self.arena.as_const(dest) {
+                    self.dispatches.push((ip, t));
+                    if self.stop_on_revisit {
+                        let vip = self.vip_at_entry(t);
+                        let progressed = self.guest_event_count() > self.events_at_block_entry;
+                        if progressed && self.block_entries.contains(&(t, vip)) {
+                            return Step::Stopped(Stop::Backedge {
+                                site: ip,
+                                target: t,
+                                vip,
+                            });
+                        }
+                    }
+                    return Step::Next(t);
+                }
+                // FETCH: `jmp qword ptr [imm]` at a handler-table slot in the VM
+                // section. The slot is not a guest predicate; read the file.
+                if inst.op_kind(0) == OpKind::Memory {
+                    let slot_addr = self.mem_address(&inst);
+                    if let Some(slot) = self.arena.as_const(slot_addr) {
+                        if self.in_vm(slot) {
+                            if self.is_cv_bytecode_fetch(slot) {
+                                self.cv_ctx_pe_fold = false;
+                                self.cv_saw_shl3 = false;
+                            }
+                            if let Some(t) = self.handler_table_target(slot) {
+                                self.dispatches.push((ip, t));
+                                return Step::Next(t);
                             }
                         }
-                        Step::Next(t)
                     }
-                    None => Step::Stopped(Stop::SymbolicBranch { site: ip, dest }),
                 }
+                Step::Stopped(Stop::SymbolicBranch { site: ip, dest })
             }
             M::Jo
             | M::Jno
@@ -3609,7 +3738,85 @@ mod cv_ret_tests {
             "bare ret to executable dest must be a Call"
         );
     }
+
+    #[test]
+    fn a_jmp_through_an_iat_slot_is_a_guest_call() {
+        // jmp qword ptr [rax]; rax holds an IAT slot, TOS is the VM resume.
+        let pe = pe_with(&[0xff, 0x20, 0x90]);
+        let mut emu = Emulator::new(&pe, STACK);
+        let slot = 0x0001_4000_0200u64;
+        emu.import_slots.insert(slot);
+        let rax = emu.arena.constant(slot, Width::W64);
+        emu.state.set_reg(Reg::Rax, rax);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        let resume = emu.arena.constant(START + 2, Width::W64);
+        emu.state.store_concrete(&emu.arena, sp, resume, Width::W64);
+        let _ = emu.run(START, 8);
+        assert!(
+            emu.events
+                .iter()
+                .any(|e| matches!(e, Event::Call { import_slot: Some(s), .. } if *s == slot)),
+            "jmp [IAT] without CTX teardown must be a Call"
+        );
+    }
 }
+
+#[cfg(test)]
+mod cv_ctx_tests {
+    use super::*;
+    use crate::binary::pe::{PeFile, Section};
+    use crate::ir::expr::Reg;
+
+    const IMAGE_BASE: u64 = 0x0001_4000_0000;
+    const VM: u64 = IMAGE_BASE + 0x1000;
+
+    fn pe_vm(data: Vec<u8>, raw: u32, vsize: u32) -> PeFile {
+        PeFile {
+            data,
+            image_base: IMAGE_BASE,
+            entry_point_rva: 0x1000,
+            size_of_image: 0x2000,
+            sections: vec![Section {
+                name: ".tvm0".into(),
+                virtual_address: 0x1000,
+                virtual_size: vsize,
+                raw_address: raw,
+                raw_size: vsize,
+                characteristics: 0x2000_0000,
+            }],
+            opt_header_offset: 0,
+            section_table_offset: 0,
+            file_alignment: 0x200,
+            section_alignment: 0x1000,
+            size_of_headers: 0x200,
+            loader_bound: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_ctx_window_ends_at_packed_fetch_stubs() {
+        let mut data = vec![0u8; 0x800];
+        // file offset 0x200 == VA VM. CTX at VM. +8 = table RVA 0x1200 (in-section).
+        data[0x200 + 8..0x200 + 16].copy_from_slice(&0x1200u64.to_le_bytes());
+        // two packed e9 stubs at CTX+0x40, targeting inside the VM section.
+        let stub = 0x200 + 0x40;
+        data[stub] = 0xe9;
+        data[stub + 1..stub + 5].copy_from_slice(&0i32.to_le_bytes());
+        data[stub + 5] = 0xe9;
+        data[stub + 6..stub + 10].copy_from_slice(&0i32.to_le_bytes());
+        let pe = pe_vm(data, 0x200, 0x600);
+        let mut emu = Emulator::with_vm_section(&pe, 0x7fff_ffff_0000, ".tvm0");
+        let rbp = emu.arena.constant(VM, Width::W64);
+        emu.state.set_reg(Reg::Rbp, rbp);
+        emu.observe_cv_ctx();
+        assert_eq!(emu.cv_ctx_base, Some(VM));
+        assert_eq!(emu.cv_ctx_size, Some(0x40));
+        assert!(emu.in_cv_ctx(VM + 0x10));
+        assert!(!emu.in_cv_ctx(VM + 0x40));
+    }
+}
+
 
 
 #[cfg(test)]
