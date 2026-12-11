@@ -354,6 +354,9 @@ pub struct Emulator<'a> {
     cv_in_vm: bool,
     /// Last shift was `shl r, 3` (opcode index → table slot).
     cv_saw_shl3: bool,
+    /// Nested FETCH probe: unresolved JCCs report NativeBranch instead of
+    /// probing again (would recurse).
+    cv_fetch_probe: bool,
     /// Whether reaching an already-recovered block entry stops evaluation.
     pub stop_on_revisit: bool,
     /// Identities of already-recovered blocks, as (handler, VIP) pairs. Reaching one again is a loop back edge. The VIP component is essential: Tencent VM shares handlers, so the same `.tvm0` address is entered many times at different points in the bytecode program.
@@ -459,6 +462,7 @@ impl<'a> Emulator<'a> {
             cv_ctx_pe_fold: true,
             cv_in_vm: false,
             cv_saw_shl3: false,
+            cv_fetch_probe: false,
             stop_on_revisit: true,
             block_entries: std::collections::HashSet::new(),
             events_at_block_entry: 0,
@@ -2174,13 +2178,46 @@ impl<'a> Emulator<'a> {
                 match self.arena.as_const(cond) {
                     Some(0) => Step::Next(next),
                     Some(_) => Step::Next(target),
-                    // A *native* conditional branch on a guest value. Both edges are already known statically, so this is reported separately from a computed jump: there is nothing to fold, CFG just needs to fork on the predicate.
-                    None => Step::Stopped(Stop::NativeBranch {
-                        site: ip,
-                        predicate: cond,
-                        taken: target,
-                        not_taken: next,
-                    }),
+                    None => {
+                        // Guest CFG diverges at FETCH, not at a mid-handler JCC.
+                        // Same next stub and VIP means this JCC never left the
+                        // handler (latch / MBA). Probe both sides to FETCH.
+                        if self.cv_fetch_probe {
+                            Step::Stopped(Stop::NativeBranch {
+                                site: ip,
+                                predicate: cond,
+                                taken: target,
+                                not_taken: next,
+                            })
+                        } else {
+                            const FETCH_PROBE: usize = 16_384;
+                            let mut taken_emu = self.clone();
+                            taken_emu.cv_fetch_probe = true;
+                            taken_emu.pins.push((cond, 1));
+                            taken_emu.apply_pins_to_regs();
+                            let mut fall_emu = self.clone();
+                            fall_emu.cv_fetch_probe = true;
+                            fall_emu.pins.push((cond, 0));
+                            fall_emu.apply_pins_to_regs();
+                            let taken_stub = taken_emu.run_to_dispatch(target, FETCH_PROBE);
+                            let fall_stub = fall_emu.run_to_dispatch(next, FETCH_PROBE);
+                            match (taken_stub, fall_stub) {
+                                (Some(t), Some(f))
+                                    if t == f
+                                        && taken_emu.current_vip()
+                                            == fall_emu.current_vip() =>
+                                {
+                                    Step::Next(next)
+                                }
+                                _ => Step::Stopped(Stop::NativeBranch {
+                                    site: ip,
+                                    predicate: cond,
+                                    taken: target,
+                                    not_taken: next,
+                                }),
+                            }
+                        }
+                    }
                 }
             }
             M::Call => {
@@ -2348,6 +2385,105 @@ impl<'a> Emulator<'a> {
                 }
 
                 Step::Stopped(Stop::Unsupported { site: ip, text: s })
+            }
+        }
+    }
+
+    /// Run from `resume` until the next handler FETCH. Guest edges diverge at
+    /// FETCH, not at a mid-handler JCC: an in-body JCC that both sides FETCH
+    /// through the same stub is the handler's own control.
+    fn run_to_dispatch(&mut self, resume: u64, budget: usize) -> Option<u64> {
+        self.stop_on_revisit = false;
+        self.cv_fetch_probe = true;
+        let before = self.dispatches.len();
+        let start_vip = self.current_vip();
+        let mut ip = resume;
+        for _ in 0..budget {
+            match self.step(ip) {
+                Step::Next(n) => {
+                    if self.dispatches.len() > before {
+                        return self.dispatches.last().map(|(_, t)| *t);
+                    }
+                    ip = n;
+                }
+                Step::Stopped(Stop::NativeBranch {
+                    taken,
+                    not_taken,
+                    predicate,
+                    ..
+                }) => {
+                    // Nested in-body JCC. The guest edge is the side whose VIP
+                    // moves before FETCH; the other is MBA/latch noise.
+                    let mut t_emu = self.clone();
+                    t_emu.pins.push((predicate, 1));
+                    t_emu.apply_pins_to_regs();
+                    let mut f_emu = self.clone();
+                    f_emu.pins.push((predicate, 0));
+                    f_emu.apply_pins_to_regs();
+                    let t_stub = t_emu.run_to_dispatch(taken, budget / 2);
+                    let f_stub = f_emu.run_to_dispatch(not_taken, budget / 2);
+                    let t_moved = t_stub.is_some() && t_emu.current_vip() != start_vip;
+                    let f_moved = f_stub.is_some() && f_emu.current_vip() != start_vip;
+                    let (chosen, stub) = match (t_moved, f_moved, t_stub, f_stub) {
+                        (true, false, s, _) => (t_emu, s),
+                        (false, true, _, s) => (f_emu, s),
+                        (_, _, s, _) => (f_emu, s.or(t_stub).or(f_stub)),
+                    };
+                    *self = chosen;
+                    return stub;
+                }
+                Step::Stopped(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// After a NativeBranch pin, rewrite GPRs, flags, and CTX so later
+    /// instructions in the same handler see the taken/fall value. Pins alone
+    /// only rewrite at `substitute` time; VIP/latch updates read memory
+    /// directly.
+    pub fn apply_pins_to_regs(&mut self) {
+        if self.pins.is_empty() {
+            return;
+        }
+        for r in crate::ir::expr::GPRS {
+            let v = self.state.reg(r);
+            let n = self.substitute(v);
+            if n != v {
+                self.state.set_reg(r, n);
+            }
+        }
+        for f in crate::vm::state::FLAGS {
+            let v = self.state.flag(f);
+            let n = self.substitute(v);
+            if n != v {
+                self.state.set_flag(f, n);
+            }
+        }
+        if let (Some(base), Some(size)) = (self.cv_ctx_base, self.cv_ctx_size) {
+            let mut off = 0u64;
+            while off < size {
+                let addr = base.wrapping_add(off);
+                match self.state.mem.get(&addr).copied() {
+                    Some(crate::vm::state::Byte::Sym { expr, index }) => {
+                        let n = self.substitute(expr);
+                        if n != expr {
+                            if let Some(c) = self.arena.as_const(n) {
+                                let b = (c >> (index * 8)) as u8;
+                                self.state
+                                    .mem
+                                    .insert(addr, crate::vm::state::Byte::Const(b));
+                            } else {
+                                self.state.mem.insert(
+                                    addr,
+                                    crate::vm::state::Byte::Sym { expr: n, index },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                off += 1;
             }
         }
     }

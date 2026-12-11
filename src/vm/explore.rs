@@ -338,8 +338,10 @@ impl<'a> Explorer<'a> {
                     ancestors.push(task.id);
                     let mut f_taken = task.emu.clone();
                     f_taken.pins.push((predicate, 1));
+                    f_taken.apply_pins_to_regs();
                     let mut f_not = task.emu.clone();
                     f_not.pins.push((predicate, 0));
+                    f_not.apply_pins_to_regs();
 
                     let id_t = BlockId {
                         handler: taken,
