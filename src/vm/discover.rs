@@ -29,7 +29,10 @@ fn is_mid_instruction(pe: &PeFile, table: &[(u64, u64)], va: u64) -> bool {
     if va < begin || va >= end {
         return false; // not covered by .pdata
     }
-
+    // CV tampers with .pdata; a multi-megabyte record is not a function.
+    if end.saturating_sub(begin) > 0x1_0000 {
+        return false;
+    }
     let mut ip = begin;
     while ip < va {
         match decode_at(pe, ip) {
@@ -42,10 +45,56 @@ fn is_mid_instruction(pe: &PeFile, table: &[(u64, u64)], va: u64) -> bool {
     ip != va
 }
 
+/// Walk back from an interior `E9` over a native prologue to the first
+/// instruction after `int3` padding. Only offsets that linearly decode to
+/// the `E9` are accepted, so junk bytes between functions are not starts.
+fn function_start_before(pe: &PeFile, e9: u64) -> u64 {
+    const MAX_BACK: u64 = 0x100;
+    let lo = e9.saturating_sub(MAX_BACK);
+    let mut best = e9;
+    let mut ip = e9;
+    while ip > lo {
+        ip -= 1;
+        let Some(b) = pe.read_va(ip, 1) else {
+            break;
+        };
+        if b.first() == Some(&0xcc) {
+            break;
+        }
+        let mut cur = ip;
+        let mut ok = true;
+        while cur < e9 {
+            match decode_at(pe, cur) {
+                Some(i) if !i.is_invalid() => {
+                    let n = i.next_ip();
+                    if n <= cur {
+                        ok = false;
+                        break;
+                    }
+                    cur = n;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && cur == e9 {
+            let pred = pe.read_va(ip.wrapping_sub(1), 1);
+            if pred.as_deref().and_then(|x| x.first()) == Some(&0xcc) {
+                best = ip;
+            }
+        }
+    }
+    best
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmEntry {
-    /// VA of the `E9` trampoline (or the all-`int3` body start for a swallowed
-    /// function) in the original code section.
+    /// VA to recover from and to patch with `jmp` to the emitted body.
+    ///
+    /// TVM: the `E9` itself (function start). CV: the `.pdata` function that
+    /// contains the `E9` into the VM, which may sit after a native prologue.
     pub trampoline_va: u64,
     /// VA inside the VM section that the trampoline jumps to.
     pub vm_entry_va: u64,
@@ -151,6 +200,15 @@ pub fn find_vm_entries(pe: &PeFile, vm_section: &str) -> Vec<VmEntry> {
             vm_entry_va,
             int3_padding: 0, // no E9 of its own
         });
+    }
+
+    // CV: the E9 into the VM is often after a native prologue. Recover and
+    // patch at the instruction after the preceding int3 pad, not the interior
+    // jump. Stable sort keeps the first in-function E9 as `vm_entry_va`.
+    for e in &mut out {
+        if e.int3_padding == 0 {
+            e.trampoline_va = function_start_before(pe, e.trampoline_va);
+        }
     }
 
     out.sort_by_key(|e| e.trampoline_va);

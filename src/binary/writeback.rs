@@ -426,7 +426,8 @@ fn prepare_one(
     ex.step_budget = steps;
     ex.time_budget = std::time::Duration::from_secs(timeout_secs);
 
-    let cfg = ex.recover(entry.vm_entry_va);
+    // Function start (TVM E9, or CV pdata begin with a later E9 into the VM).
+    let cfg = ex.recover(entry.trampoline_va);
     let blocks = sched::schedule(&cfg);
     let entry_va = entry.trampoline_va;
     let incomplete = why_incomplete(&cfg);
