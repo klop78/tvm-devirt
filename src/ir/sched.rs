@@ -1295,16 +1295,9 @@ fn retarget_stack_args(instrs: &mut [Instr], call_rsp: &[(usize, Option<u64>)], 
 
         let lo = candidates.iter().map(|(_, t, _)| *t).min().unwrap();
         let hi = candidates.iter().map(|(_, t, _)| *t).max().unwrap();
-        const SLACK: i64 = 8;
-        let aims_into_span = if let Instr::Call { args, .. } = &instrs[*call_idx] {
-            args.iter().any(|(_, o)| match o {
-                Operand::Frame(f) => *f >= lo - SLACK && *f <= hi + SLACK,
-                _ => false,
-            })
-        } else {
-            false
-        };
-        if aims_into_span {
+        // A later call may be the one handed the buffer pointer; the stores still
+        // sit in this call's scan window (previous-call..this-call).
+        if aims_into_span(instrs, lo, hi) {
             continue;
         }
 
@@ -1316,6 +1309,21 @@ fn retarget_stack_args(instrs: &mut [Instr], call_rsp: &[(usize, Option<u64>)], 
             *disp = 0;
         }
     }
+}
+
+/// True when any call in the block is handed a Frame pointer into `[lo, hi]`
+/// (with a few bytes of slack). Those stores are a buffer, not outgoing args.
+fn aims_into_span(instrs: &[Instr], lo: i64, hi: i64) -> bool {
+    const SLACK: i64 = 8;
+    instrs.iter().any(|ins| {
+        let Instr::Call { args, .. } = ins else {
+            return false;
+        };
+        args.iter().any(|(_, o)| match o {
+            Operand::Frame(f) => *f >= lo - SLACK && *f <= hi + SLACK,
+            _ => false,
+        })
+    })
 }
 
 /// Win64 shadow space: the four register arguments' homing slots.
@@ -3089,6 +3097,71 @@ mod tests {
                 ),
                 "store {n} is a genuine stack argument and must be re-anchored to the \
                  ABI area; got {ins:?}"
+            );
+        }
+    }
+
+    /// Stores that sit in an earlier call's scan window stay Frame-anchored when a
+    /// later call is handed a pointer into the same span (1ec0 sprintf buffer).
+    #[test]
+    fn stores_are_not_re_anchored_when_a_later_call_is_given_their_address() {
+        let stack_base = STACK_BASE;
+        // Previous call's RSP, as in 1ec0: GetCurrentProcessId at entry-0xd0.
+        let prev_rsp = stack_base.wrapping_sub(0xd0);
+        let later_rsp = stack_base.wrapping_sub(0xd0);
+
+        let mut instrs = vec![
+            Instr::Store {
+                addr: Operand::Frame(-0x78),
+                value: Operand::Imm(0x6f304969496f5f5f),
+                disp: 0,
+                width: Width::W64,
+            },
+            Instr::Store {
+                addr: Operand::Frame(-0x70),
+                value: Operand::Imm(0x5f316949306f6969),
+                disp: 0,
+                width: Width::W64,
+            },
+            Instr::Store {
+                addr: Operand::Frame(-0x68),
+                value: Operand::Imm(0x6425),
+                disp: 0,
+                width: Width::W16,
+            },
+            Instr::Store {
+                addr: Operand::Frame(-0x66),
+                value: Operand::Imm(0),
+                disp: 0,
+                width: Width::W8,
+            },
+            Instr::Call {
+                target: CallTarget::Direct(0x18000adc0),
+                args: Vec::new(),
+            },
+            Instr::Call {
+                target: CallTarget::Direct(0x1800020e0),
+                args: vec![
+                    (Reg::Rcx, Operand::Frame(-0x58)),
+                    (Reg::Rdx, Operand::Frame(-0x78)),
+                ],
+            },
+        ];
+        retarget_stack_args(
+            &mut instrs,
+            &[(4, Some(prev_rsp)), (5, Some(later_rsp))],
+            stack_base,
+        );
+        for (n, ins) in instrs[..4].iter().enumerate() {
+            assert!(
+                matches!(
+                    ins,
+                    Instr::Store {
+                        addr: Operand::Frame(_),
+                        ..
+                    }
+                ),
+                "store {n} feeds a buffer a later call is handed; got {ins:?}"
             );
         }
     }
