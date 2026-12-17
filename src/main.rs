@@ -81,7 +81,7 @@ enum Cmd {
         #[arg(long, value_parser = parse_u64, default_value_t = vm::DEFAULT_STACK_BASE)]
         stack_base: u64,
         /// Per-path instruction budget.
-        #[arg(long, default_value_t = 400_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         /// Maximum blocks to recover.
         #[arg(long, default_value_t = 512)]
@@ -107,7 +107,7 @@ enum Cmd {
         #[arg(long, value_parser = parse_u64, default_value_t = vm::DEFAULT_STACK_BASE)]
         stack_base: u64,
         /// Stop after this many VM instructions & dump.
-        #[arg(long, default_value_t = 400_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         /// Bytes of context to dump either side of RBP.
         #[arg(long, default_value_t = 0x120)]
@@ -120,7 +120,7 @@ enum Cmd {
         va: u64,
         #[arg(long, value_parser = parse_u64, default_value_t = vm::DEFAULT_STACK_BASE)]
         stack_base: u64,
-        #[arg(long, default_value_t = 400_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         #[arg(long, default_value_t = 256)]
         max_blocks: usize,
@@ -140,7 +140,7 @@ enum Cmd {
         va: u64,
         #[arg(long, value_parser = parse_u64, default_value_t = vm::DEFAULT_STACK_BASE)]
         stack_base: u64,
-        #[arg(long, default_value_t = 400_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         #[arg(long, default_value_t = 256)]
         max_blocks: usize,
@@ -154,7 +154,7 @@ enum Cmd {
     WriteDevirt {
         input: PathBuf,
         output: PathBuf,
-        #[arg(long, default_value_t = 500_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         /// Wall-clock backstop per function.
         #[arg(long, default_value_t = 600)]
@@ -178,7 +178,7 @@ enum Cmd {
         output: Option<PathBuf>,
         #[arg(long, value_parser = parse_u64, default_value_t = vm::DEFAULT_STACK_BASE)]
         stack_base: u64,
-        #[arg(long, default_value_t = 400_000)]
+        #[arg(long, default_value_t = 2_000_000)]
         steps: usize,
         #[arg(long, default_value_t = 120)]
         timeout: u64,
