@@ -167,7 +167,7 @@ impl<'a> Explorer<'a> {
         cfg
     }
 
-    pub const VIP_PROBE_STEPS: usize = 20_000;
+    pub const VIP_PROBE_STEPS: usize = 80_000;
 
     fn recover_pass(&self, start: u64, cut_at: &HashSet<BlockId>, vip_slot: Option<u64>) -> Cfg {
         self.recover_pass_with(start, cut_at, None, vip_slot)

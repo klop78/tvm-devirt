@@ -617,7 +617,7 @@ impl<'a> Emulator<'a> {
 
         match self.read_const_qword(base.wrapping_add(vip_off)) {
             Some(vip) => {
-                if !self.in_vm(vip) || Some(vip) == self.unwind_slot {
+                if Some(vip) == self.unwind_slot {
                     return None;
                 }
                 mix(vip_off, vip, &mut h);
@@ -2204,6 +2204,7 @@ impl<'a> Emulator<'a> {
                             match (taken_stub, fall_stub) {
                                 (Some(t), Some(f))
                                     if t == f
+                                        && taken_emu.current_vip().is_some()
                                         && taken_emu.current_vip()
                                             == fall_emu.current_vip() =>
                                 {
@@ -2422,8 +2423,12 @@ impl<'a> Emulator<'a> {
                     f_emu.apply_pins_to_regs();
                     let t_stub = t_emu.run_to_dispatch(taken, budget / 2);
                     let f_stub = f_emu.run_to_dispatch(not_taken, budget / 2);
-                    let t_moved = t_stub.is_some() && t_emu.current_vip() != start_vip;
-                    let f_moved = f_stub.is_some() && f_emu.current_vip() != start_vip;
+                    let t_moved = t_stub.is_some()
+                        && t_emu.current_vip().is_some()
+                        && t_emu.current_vip() != start_vip;
+                    let f_moved = f_stub.is_some()
+                        && f_emu.current_vip().is_some()
+                        && f_emu.current_vip() != start_vip;
                     let (chosen, stub) = match (t_moved, f_moved, t_stub, f_stub) {
                         (true, false, s, _) => (t_emu, s),
                         (false, true, _, s) => (f_emu, s),
@@ -3103,17 +3108,25 @@ impl<'a> Emulator<'a> {
             }
             if i % SAMPLE_EVERY == 0 {
                 if let Some(base) = self.arena.as_const(self.state.reg(Reg::Rbp)) {
-                    for off in (0..WINDOW).step_by(8) {
-                        if let Some(v) = self.read_const_qword(base.wrapping_add(off)) {
-                            if self.in_vm(v) && Some(v) != self.unwind_slot {
+                    let (lo, hi) = match (self.cv_ctx_base, self.cv_ctx_size) {
+                        (Some(b), Some(sz)) => (b, b.wrapping_add(sz)),
+                        _ => (base, base.wrapping_add(WINDOW)),
+                    };
+                    let mut off = 0u64;
+                    while lo.wrapping_add(off) < hi && off < 0x800 {
+                        let addr = lo.wrapping_add(off);
+                        if let Some(v) = self.read_const_qword(addr) {
+                            if Some(v) != self.unwind_slot {
                                 seen.entry(off).or_default().insert(v);
                             }
                         }
+                        off += 8;
                     }
                 }
             }
             match self.step(ip) {
                 Step::Next(n) => ip = n,
+                Step::Stopped(Stop::NativeBranch { not_taken, .. }) => ip = not_taken,
                 Step::Stopped(_) => break,
             }
         }
@@ -3353,7 +3366,7 @@ fn slot_confirms_register(op: &Op, reg: Reg) -> bool {
     }
 }
 
-/// Choose the VIP slot from per-offset observations of distinct `.tvm0` values. Split out from [`Emulator::discover_vip_slot`] so the decision can be tested without a binary: the probe needs a loaded PE and a running interpreter, the choice needs neither.
+/// Choose the VIP slot from per-offset observations of distinct stored values. Split out from [`Emulator::discover_vip_slot`] so the decision can be tested without a binary: the probe needs a loaded PE and a running interpreter, the choice needs neither.
 fn pick_vip_slot(seen: &HashMap<u64, HashSet<u64>>) -> Option<u64> {
     seen.iter()
         .max_by_key(|(off, vals)| (vals.len(), std::cmp::Reverse(**off)))
