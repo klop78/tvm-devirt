@@ -355,6 +355,9 @@ pub struct Emulator<'a> {
     /// re-enters the VM section (nested wrapper / CTX init).
     cv_ctx_pe_fold: bool,
     cv_in_vm: bool,
+    /// Guest-owned stack boundary at first RIP in the VM section (native
+    /// prologue already applied). `stack_base` remains the function-entry origin.
+    guest_rsp_floor: Option<u64>,
     /// Last shift was `shl r, 3` (opcode index → table slot).
     cv_saw_shl3: bool,
     /// Nested FETCH probe: unresolved JCCs report NativeBranch instead of
@@ -469,6 +472,7 @@ impl<'a> Emulator<'a> {
             cv_ctx_size: None,
             cv_ctx_pe_fold: true,
             cv_in_vm: false,
+            guest_rsp_floor: None,
             cv_saw_shl3: false,
             cv_fetch_probe: false,
             stop_on_revisit: true,
@@ -940,7 +944,9 @@ impl<'a> Emulator<'a> {
         addr < self.guest_stack_floor()
     }
 
-    /// The lowest address the guest itself can be using, i.e. its stack pointer. Read from context's RSP slot when available, since that is the guest's real stack pointer; the machine RSP belongs to the interpreter.
+    /// The lowest address the guest itself can be using. Frozen at VM handoff
+    /// so interpreter spills below that RSP stay scratch; `stack_base` is only
+    /// the function-entry origin and is not reused after freeze.
     fn guest_stack_floor(&self) -> u64 {
         let from_ctx = self.guest_ctx.and_then(|base| {
             let layout = self.guest_layout.unwrap_or(LAYOUTS[0]);
@@ -950,16 +956,26 @@ impl<'a> Emulator<'a> {
         });
         // The slot is only believed when it actually looks like a guest stack
         // pointer: at or below the entry RSP, and outside VM's own context.
-        match from_ctx {
+        let ctx_rsp = match from_ctx {
             Some(rsp)
                 if rsp <= self.stack_base
                     && self
                         .guest_ctx
                         .is_some_and(|base| rsp > base + GUEST_IMAGE_BYTES) =>
             {
-                rsp
+                Some(rsp)
             }
-            _ => self.stack_base,
+            _ => None,
+        };
+        if let Some(f) = self.guest_rsp_floor {
+            // Guest alloca after VM entry may lower the floor; missing/rejected
+            // context RSP must not reset to `stack_base`.
+            match ctx_rsp {
+                Some(rsp) if rsp <= f => rsp.min(f),
+                _ => f,
+            }
+        } else {
+            ctx_rsp.unwrap_or(self.stack_base)
         }
     }
 
@@ -1742,6 +1758,15 @@ impl<'a> Emulator<'a> {
             self.cv_ctx_pe_fold = true;
             self.cv_saw_shl3 = false;
             self.observe_cv_ctx();
+            if self.guest_rsp_floor.is_none() {
+                if let Some(rsp) = self.arena.as_const(self.state.reg(Reg::Rsp)) {
+                    if rsp <= self.stack_base
+                        && rsp >= self.stack_base.saturating_sub(GUEST_FRAME_WINDOW)
+                    {
+                        self.guest_rsp_floor = Some(rsp);
+                    }
+                }
+            }
         }
         self.cv_in_vm = now_vm;
         if now_vm {
