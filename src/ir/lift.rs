@@ -3110,6 +3110,14 @@ impl<'a> Emulator<'a> {
             }
             self.state.set_reg(r, u);
         }
+        if let (Some(base), Some(ret)) = (self.guest_ctx.or(self.cv_ctx_base), ret) {
+            let layout = self.guest_layout.unwrap_or(LAYOUTS[0]);
+            if let Some(addr) = layout.slot(base, Reg::Rax) {
+                self.state.store_concrete(&self.arena, addr, ret, Width::W64);
+                self.arena.bump_mem_gen();
+                self.arena.note_concrete_store(addr, 8);
+            }
+        }
         // Any setup before this call belonged to it, not to the next one.
         self.written_args.clear();
         self.clobber_arith_flags();
