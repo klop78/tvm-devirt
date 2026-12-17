@@ -583,6 +583,7 @@ fn a_tail_call_to_a_retargeted_trampoline_names_the_body() {
         None,
         &redirect,
         None,
+        (0, 0),
     )
     .expect("emit");
     let bytes = asm.assemble(0x1402c6000).expect("assemble");
@@ -935,6 +936,7 @@ fn a_fused_comparison_uses_the_operand_width() {
         None,
         &CallRedirects::none(),
         None,
+        (0, 0),
     )
     .expect("emit");
     asm.set_label(&mut taken).expect("label");
@@ -1057,6 +1059,7 @@ fn a_boundary_move_does_not_clobber_the_compared_register() {
         None,
         &CallRedirects::none(),
         None,
+        (0, 0),
     )
     .expect("emit");
     asm.set_label(&mut taken).expect("label");
@@ -1416,6 +1419,7 @@ fn a_fused_comparison_on_an_entry_register_names_that_register() {
         None,
         &CallRedirects::none(),
         None,
+        (0, 0),
     )
     .expect("emit must not fail: rcx's entry value has a location");
     asm.set_label(&mut taken).expect("label");
@@ -1632,6 +1636,7 @@ fn a_narrow_control_value_is_tested_at_its_own_width() {
         None,
         &CallRedirects::none(),
         None,
+        (0, 0),
     )
     .expect("emit");
     asm.set_label(&mut taken).expect("label");

@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ISLAND_IP: AtomicU64 = AtomicU64::new(0x0000_ffff_0000_0000);
+
 
 /// Remove any move targeting RSP. Emitted code keeps RSP at a fixed offset from the function's entry throughout the body: the prologue reserves the frame and the epilogue restores it, so emitting a boundary move that changes RSP would misalign every subsequent frame-slot access.
 pub(crate) fn strip_rsp(moves: &[Move]) -> Vec<Move> {
@@ -168,6 +172,7 @@ pub(crate) fn emit_terminator(
     next: Option<BlockId>,
     redirect: &CallRedirects,
     pe: Option<&PeFile>,
+    vm_range: (u64, u64),
 ) -> Result<()> {
     // Resolve a target to a label, dropping it when it is the fallthrough.
     let jump_lbl = |tgt: &BlockId| -> Option<CodeLabel> {
@@ -208,17 +213,14 @@ pub(crate) fn emit_terminator(
             }
         }
         Terminator::JumpText(tgt) => {
-            // Guest `.text` island after the VM (CV `mov al,1` / `add rsp`
-            // / `pop` / `ret`). Recovery stops at JumpText and never
-            // evaluates these bytes; they are copied verbatim after our
-            // frame is gone. The wrapper prologue at the original entry
-            // still ran, so the island's own epilogue is required.
+            // Guest `.text` after 3BE. Copy through `ret` or a transfer
+            // back into the VM; recovery never evaluates these bytes.
             emit_moves(asm, &strip_rsp(moves), layout)?;
             emit_restores(asm, layout)?;
             if layout.frame_size > 0 {
                 asm.add(rsp, layout.frame_size as i32)?;
             }
-            if !inline_text_island(asm, pe, tgt.handler)? {
+            if !inline_text_island(asm, pe, tgt.handler, vm_range)? {
                 asm.jmp(tgt.handler)?;
             }
         }
@@ -413,46 +415,80 @@ pub(crate) fn emit_terminator(
     Ok(())
 }
 
-/// Copy the original `.text` island at `start` (through its `ret`) into `asm`.
+/// Copy original `.text` from `start` until `ret` or a jump/call into the VM.
 ///
-/// These bytes are guest code, not VM handlers: recovery never evaluates them.
-/// RIP-relative or non-straight-line islands stay as `jmp start`.
-fn inline_text_island(asm: &mut CodeAssembler, pe: Option<&PeFile>, start: u64) -> Result<bool> {
+/// Intra-`.text` near jumps and calls stay in the copy. RIP-relative memory,
+/// conditional branches, and undecodable bytes fall back to `jmp start`.
+fn inline_text_island(
+    asm: &mut CodeAssembler,
+    pe: Option<&PeFile>,
+    start: u64,
+    vm: (u64, u64),
+) -> Result<bool> {
     let Some(pe) = pe else {
         return Ok(false);
     };
-    const MAX: usize = 64;
-    let Some(bytes) = pe.read_va(start, MAX) else {
-        return Ok(false);
-    };
-    let mut dec = iced_x86::Decoder::with_ip(64, bytes, start, iced_x86::DecoderOptions::NONE);
+    let in_vm = |va: u64| vm.1 > vm.0 && (vm.0..vm.1).contains(&va);
+    const MAX_INST: usize = 32;
+    const MAX_BYTES: usize = 128;
+    let mut ip = start;
     let mut insts: Vec<iced_x86::Instruction> = Vec::new();
-    while dec.can_decode() && insts.len() < 16 {
+    let mut complete = false;
+    while insts.len() < MAX_INST && ip.wrapping_sub(start) < MAX_BYTES as u64 {
+        let Some(bytes) = pe.read_va(ip, 16) else {
+            return Ok(false);
+        };
+        let mut dec = iced_x86::Decoder::with_ip(64, bytes, ip, iced_x86::DecoderOptions::NONE);
         let inst = dec.decode();
         if inst.is_invalid() {
             return Ok(false);
         }
-        if inst.is_ip_rel_memory_operand() {
+        use iced_x86::FlowControl;
+        let fc = inst.flow_control();
+        if inst.is_ip_rel_memory_operand()
+            && !matches!(
+                fc,
+                FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+            )
+        {
             return Ok(false);
         }
-        match inst.flow_control() {
-            iced_x86::FlowControl::Return => {
+        match fc {
+            FlowControl::Return => {
                 insts.push(inst);
+                complete = true;
                 break;
             }
-            iced_x86::FlowControl::Next => insts.push(inst),
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                insts.push(inst);
+                ip = inst.next_ip();
+            }
+            FlowControl::UnconditionalBranch => {
+                let dest = inst.near_branch64();
+                if in_vm(dest) {
+                    insts.push(inst);
+                    complete = true;
+                    break;
+                }
+                if pe.is_executable(dest) && !in_vm(dest) {
+                    insts.push(inst);
+                    ip = dest;
+                    continue;
+                }
+                return Ok(false);
+            }
             _ => return Ok(false),
         }
     }
-    if !matches!(
-        insts.last().map(|i| i.flow_control()),
-        Some(iced_x86::FlowControl::Return)
-    ) {
+    if !complete {
         return Ok(false);
     }
-    for inst in insts {
-        let mut inst = inst;
-        inst.set_ip(0);
+    let base = ISLAND_IP.fetch_add((insts.len() as u64 + 1) * 16, Ordering::Relaxed);
+    for (i, mut inst) in insts.into_iter().enumerate() {
+        inst.set_ip(base + (i as u64) * 16);
         asm.add_instruction(inst).map_err(|e| {
             anyhow::anyhow!("inlining .text island at {start:#x} failed to encode: {e}")
         })?;

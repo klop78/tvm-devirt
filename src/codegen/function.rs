@@ -444,7 +444,7 @@ pub fn emit_function(
 }
 
 pub fn emit_function_full(
-    _cfg: &Cfg,
+    cfg: &Cfg,
     blocks: &[SchedBlock],
     allocs: &[Alloc],
     base_va: u64,
@@ -528,6 +528,7 @@ pub fn emit_function_full(
         let moves = regalloc::reconcile(b, alloc);
         emit_terminator(
             &mut asm, alloc, b, &moves, &label_of, &layout, next_id, redirect, Some(pe),
+            cfg.vm_range,
         )?;
         // Did this block emit anything? If not, the next block's label would share an
         // instruction with this one's.
