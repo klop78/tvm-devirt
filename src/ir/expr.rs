@@ -52,7 +52,7 @@ impl Ref {
     fn from_index(i: usize) -> Ref {
         Ref(NonZeroU32::new(i as u32 + 1).expect("arena index overflow"))
     }
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0.get() as usize - 1
     }
 }
@@ -733,6 +733,32 @@ impl Arena {
             }
         }
 
+        // `and r14d, 1` on a pushfq word must be copied structurally. Post-order
+        // `bin` on the inner Or/Shl arms would extract CF before the And is seen.
+        let mut keep_raw: HashSet<Ref> = HashSet::new();
+        for &n in &order {
+            if let Op::Bin(BinOp::And, xa, xb) = *src.op(n) {
+                if src.as_const(xb) == Some(1) && looks_like_packed_flags(src, xa) {
+                    let mut st = vec![n];
+                    while let Some(x) = st.pop() {
+                        if keep_raw.insert(x) {
+                            st.extend(src.children(x));
+                        }
+                    }
+                }
+            }
+            if let Op::Bin(BinOp::Eq, xa, xb) = *src.op(n) {
+                if src.as_const(xb) == Some(0) {
+                    if let Op::Bin(BinOp::And, ya, yb) = *src.op(xa) {
+                        if src.as_const(yb) == Some(1) && looks_like_packed_flags(src, ya) {
+                            keep_raw.insert(n);
+                        }
+                    }
+                }
+            }
+        }
+
+
         for cur in order {
             if memo.contains_key(&cur) {
                 continue;
@@ -755,9 +781,13 @@ impl Arena {
                     let a = memo[&a];
                     self.load_at(a, w, gen_at)
                 }
-                Op::Bin(op, a, b) => {
-                    let (a, b) = (memo[&a], memo[&b]);
-                    self.bin(op, a, b)
+                Op::Bin(op, xa, xb) => {
+                    let (a, b) = (memo[&xa], memo[&xb]);
+                    if keep_raw.contains(&cur) {
+                        self.bin_raw(op, a, b)
+                    } else {
+                        self.bin(op, a, b)
+                    }
                 }
                 Op::Un(op, a) => {
                     let a = memo[&a];
@@ -765,7 +795,14 @@ impl Arena {
                 }
                 Op::Zext(a) => {
                     let a = memo[&a];
-                    self.zext(a, w)
+                    if keep_raw.contains(&cur) {
+                        self.intern(Node {
+                            op: Op::Zext(a),
+                            width: w,
+                        })
+                    } else {
+                        self.zext(a, w)
+                    }
                 }
                 Op::Sext(a) => {
                     let a = memo[&a];
@@ -773,7 +810,14 @@ impl Arena {
                 }
                 Op::Trunc(a) => {
                     let a = memo[&a];
-                    self.trunc(a, w)
+                    if keep_raw.contains(&cur) {
+                        self.intern(Node {
+                            op: Op::Trunc(a),
+                            width: w,
+                        })
+                    } else {
+                        self.trunc(a, w)
+                    }
                 }
                 Op::Select(c, a, b) => {
                     let (c, a, b) = (memo[&c], memo[&a], memo[&b]);
@@ -1099,6 +1143,27 @@ impl Arena {
         })
     }
 
+    /// Intern `a op b` without peephole extraction. CV JMP_FLAGS tests a packed
+    /// RFLAGS word that arrived in a GPR from a previous block (`and r14d, 1`);
+    /// `bin` would `bit_at` that into the live CF leaf.
+    pub fn bin_raw(&mut self, op: BinOp, a: Ref, b: Ref) -> Ref {
+        let width = match op {
+            BinOp::Ult | BinOp::Slt | BinOp::Eq => Width::W8,
+            _ => self.width(a).max(self.width(b)),
+        };
+        let (a, b) = if op.is_commutative() {
+            let swap = self.is_const(a) && !self.is_const(b) || (!self.is_const(b) && a > b);
+            if swap { (b, a) } else { (a, b) }
+        } else {
+            (a, b)
+        };
+        self.intern(Node {
+            op: Op::Bin(op, a, b),
+            width,
+        })
+    }
+
+
     /// Algebraic identities plus the Tencent VM MBA rule set. TVM builds large expressions by recursively applying a handful of trivial MBA identities.
     fn simplify_bin(&mut self, op: BinOp, a: Ref, b: Ref, width: Width) -> Option<Ref> {
         let mask = width.mask();
@@ -1260,6 +1325,11 @@ impl Arena {
             BinOp::And => {
                 if a == b {
                     return Some(a);
+                }
+                // Incoming `and r14d, 1` (0704) must stay a GPR test. In-block
+                // packs still extract CF via `bit_at` at the lift site (566d8).
+                if cb == Some(1) && looks_like_packed_flags(self, a) {
+                    return None;
                 }
                 // Extract a single bit out of a bit-composition: `(x >> k) & 1`. The VM packs the flags into one word and unpacks it again around every guest transition, so this pattern appears for every flag on every such boundary.
                 if cb == Some(1) {
@@ -1787,7 +1857,7 @@ impl Arena {
     }
 
     /// Bits that are provably zero in `r`. A miniature `computeKnownBits`. This is what lets the masking idioms TVM generates collapse: the VM constantly builds values like `((x & 0xffff_ffff_ffff_0000) | zext16(y)) & 0xffff`, where the outer mask annihilates the first term.
-    fn bit_at(&mut self, r: Ref, k: u64) -> Option<Ref> {
+    pub(crate) fn bit_at(&mut self, r: Ref, k: u64) -> Option<Ref> {
         if k >= 64 {
             return None;
         }
@@ -2206,6 +2276,54 @@ fn shift_count(y: u64, width: Width) -> u64 {
         _ => y & 0x1f,
     }
 }
+
+/// `pushfq` result: `(… | ((zf & 1) << 6) | ((cf & 1) << 0) | 2)`.
+/// A lone Ult/Eq is already an extracted flag, not a pack.
+pub fn looks_like_packed_flags(arena: &Arena, r: Ref) -> bool {
+    fn peel(arena: &Arena, mut r: Ref) -> Ref {
+        for _ in 0..8 {
+            match *arena.op(r) {
+                Op::Zext(inner) | Op::Trunc(inner) => r = inner,
+                _ => break,
+            }
+        }
+        r
+    }
+    fn walk(arena: &Arena, r: Ref, depth: u32) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let r = peel(arena, r);
+        if let Some(c) = arena.as_const(r) {
+            // RFLAGS bits CF/1/PF/AF/ZF/SF/DF/OF (and the reserved 1-bit).
+            const RFLAGS_BITS: u64 = 0xD57;
+            return c != 0 && (c & !RFLAGS_BITS) == 0;
+        }
+        match arena.as_bin(r) {
+            Some((BinOp::Or, x, y)) => walk(arena, x, depth + 1) || walk(arena, y, depth + 1),
+            Some((BinOp::Shl, _, sh)) => {
+                matches!(arena.as_const(sh), Some(0 | 2 | 4 | 6 | 7 | 10 | 11))
+            }
+            Some((BinOp::And, x, y)) if arena.as_const(y) == Some(1) => walk(arena, x, depth + 1),
+            _ => false,
+        }
+    }
+    walk(arena, r, 0)
+}
+
+/// Packed RFLAGS *word* (Or/Shl composition), not a lone `& 1` or reserved `2`.
+pub fn looks_like_packed_flags_word(arena: &Arena, r: Ref) -> bool {
+    let mut cur = r;
+    for _ in 0..8 {
+        match *arena.op(cur) {
+            Op::Zext(inner) | Op::Trunc(inner) => cur = inner,
+            _ => break,
+        }
+    }
+    matches!(arena.as_bin(cur), Some((BinOp::Or | BinOp::Shl, _, _)))
+        && looks_like_packed_flags(arena, r)
+}
+
 
 /// Depth-limited rendering, for diagnostics.
 pub fn render(a: &Arena, r: Ref, max_depth: u32) -> String {
@@ -2753,6 +2871,47 @@ mod tests {
         let h2 = dst.graft(&src, o, &mut HashMap::new());
         assert_ne!(h1, h2, "a counted opaque must be reissued per graft");
     }
+
+    #[test]
+    fn looks_like_packed_flags_accepts_cf_or_reserved() {
+        let mut a = Arena::default();
+        let x = a.init_reg(Reg::Rax);
+        let y = a.init_reg(Reg::Rcx);
+        let ult = a.bin(BinOp::Ult, x, y);
+        let z = a.zext(ult, Width::W64);
+        let two = a.constant(2, Width::W64);
+        let pack = a.bin(BinOp::Or, z, two);
+        assert!(looks_like_packed_flags(&a, pack), "{}", render(&a, pack, 8));
+        assert!(!looks_like_packed_flags(&a, ult));
+        let xor = a.bin(BinOp::Xor, x, y);
+        assert!(!looks_like_packed_flags(&a, xor));
+        let one = a.constant(1, Width::W64);
+        let and1 = a.bin(BinOp::And, pack, one);
+        match *a.op(and1) {
+            Op::Bin(BinOp::And, _, b) => assert_eq!(a.as_const(b), Some(1)),
+            _ => panic!("bin extracted {}", render(&a, and1, 8)),
+        }
+    }
+
+    #[test]
+    fn graft_keeps_and_of_packed_flags() {
+        let mut src = Arena::default();
+        let x = src.init_reg(Reg::Rax);
+        let y = src.init_reg(Reg::Rcx);
+        let ult = src.bin(BinOp::Ult, x, y);
+        let z = src.zext(ult, Width::W64);
+        let two = src.constant(2, Width::W64);
+        let pack = src.bin(BinOp::Or, z, two);
+        let one = src.constant(1, Width::W64);
+        let and1 = src.bin_raw(BinOp::And, pack, one);
+        let mut dst = Arena::default();
+        let out = dst.graft(&src, and1, &mut HashMap::new());
+        match *dst.op(out) {
+            Op::Bin(BinOp::And, _, b) => assert_eq!(dst.as_const(b), Some(1)),
+            _ => panic!("graft extracted {}", render(&dst, out, 8)),
+        }
+    }
+
 
     #[test]
     fn compact_removes_unreachable_nodes_and_preserves_structure() {

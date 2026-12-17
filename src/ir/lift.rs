@@ -392,6 +392,11 @@ pub struct Emulator<'a> {
     import_slots: std::collections::HashSet<u64>,
     /// Argument registers an instruction has written since the last call. This is what separates a real argument from a leftover, and it has to be a record of *writes*, not a test on the value.
     written_args: std::collections::HashSet<Reg>,
+    /// GPR values at [`Self::begin_block`]. `and r14d, 1` on the same packed
+    /// Ref is 0704 (incoming RFLAGS). A pack interned after entry is 566d8.
+    block_entry_gprs: std::collections::HashMap<Reg, Ref>,
+    /// Last `and` used `bin_raw`. The following `jcc` must not substitute ZF.
+    keep_raw_and_zf: bool,
     /// Layout the guest register image was found to use, once known. Cached with
     /// the base, since the two are only meaningful together.
     pub guest_layout: Option<Layout>,
@@ -478,6 +483,8 @@ impl<'a> Emulator<'a> {
             assume_cet_disabled: true,
             vm_range,
             written_args: std::collections::HashSet::new(),
+            block_entry_gprs: std::collections::HashMap::new(),
+            keep_raw_and_zf: false,
             guest_layout: None,
             // Set by the caller from `discover_vip_slot` before recovery proper.
             // Left `None` here so that nothing silently depends on a default offset:
@@ -888,6 +895,11 @@ impl<'a> Emulator<'a> {
     /// Note that a block is starting, for the "a loop must make progress" chk.
     pub fn begin_block(&mut self) {
         self.events_at_block_entry = self.guest_event_count();
+        self.keep_raw_and_zf = false;
+        self.block_entry_gprs.clear();
+        for r in crate::ir::expr::GPRS {
+            self.block_entry_gprs.insert(r, self.state.reg(r));
+        }
     }
 
     /// Count of events that carry guest program semantics.
@@ -1367,7 +1379,11 @@ impl<'a> Emulator<'a> {
 
     fn set_zf_sf_pf(&mut self, result: Ref, width: Width) {
         let zero = self.arena.constant(0, width);
-        let zf = self.arena.bin(BinOp::Eq, result, zero);
+        let zf = if self.keep_raw_and_zf {
+            self.arena.bin_raw(BinOp::Eq, result, zero)
+        } else {
+            self.arena.bin(BinOp::Eq, result, zero)
+        };
         self.state.set_flag(Flag::Zf, zf);
 
         let sb = self.arena.constant(width.sign_bit(), width);
@@ -1812,17 +1828,70 @@ impl<'a> Emulator<'a> {
             }
             M::And | M::Or | M::Xor => {
                 let w = self.op_width(&inst, 0);
-                let a = self.read_op(&inst, 0);
-                let b = self.read_op(&inst, 1);
-                let b = self.arena.sext(b, w);
+                let dest_reg = (inst.op_kind(0) == OpKind::Register)
+                    .then(|| decode_reg(inst.op_register(0)))
+                    .flatten();
+                let pack_src = dest_reg.and_then(|(base, _, _)| {
+                    let v = self.state.reg(base);
+                    crate::ir::expr::looks_like_packed_flags(&self.arena, v).then_some((base, v))
+                });
+                // Dest of `and r/m, 1` on a pack stays the GPR test (0704
+                // successors still see RFLAGS). ZF extracts CF only when the
+                // pack was built in this block (566d8 tick Ult).
+                let keep_dest = inst.mnemonic() == M::And
+                    && matches!(
+                        inst.op_kind(1),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to16
+                            | OpKind::Immediate8to32
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate16
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                    )
+                    && inst.immediate(1) == 1
+                    && pack_src.is_some();
+                let incoming = pack_src.is_some_and(|(_, v)| {
+                    self.block_entry_gprs.values().any(|&e| e == v)
+                });
+                let keep_zf = keep_dest && incoming;
+                let (a, b) = if keep_dest {
+                    let (base, _) = pack_src.unwrap();
+                    let a = self.state.reg(base);
+                    let b = self.read_op(&inst, 1);
+                    let b = self.arena.trunc(b, w);
+                    let b = self.arena.zext(b, Width::W64);
+                    (a, b)
+                } else {
+                    let a = self.read_op(&inst, 0);
+                    let b = self.read_op(&inst, 1);
+                    let b = self.arena.sext(b, w);
+                    (a, b)
+                };
                 let op = match inst.mnemonic() {
                     M::And => BinOp::And,
                     M::Or => BinOp::Or,
                     _ => BinOp::Xor,
                 };
-                let r = self.arena.bin(op, a, b);
-                let r = self.arena.trunc(r, w);
-                self.set_logic_flags(r, w);
+                let r = if keep_dest {
+                    self.arena.bin_raw(op, a, b)
+                } else {
+                    let r = self.arena.bin(op, a, b);
+                    self.arena.trunc(r, w)
+                };
+                self.keep_raw_and_zf = keep_zf;
+                if keep_dest && !keep_zf {
+                    let extracted = match self.arena.bit_at(a, 0) {
+                        Some(bit) => bit,
+                        None => {
+                            let r = self.arena.bin(op, a, b);
+                            self.arena.trunc(r, w)
+                        }
+                    };
+                    self.set_logic_flags(extracted, w);
+                } else {
+                    self.set_logic_flags(r, w);
+                }
                 self.write_op(&inst, 0, r);
                 Step::Next(next)
             }
@@ -2173,7 +2242,12 @@ impl<'a> Emulator<'a> {
             | M::Jg => {
                 let cc = jcc_cc(inst.mnemonic()).expect("jcc cc");
                 let cond = self.condition(cc);
-                let cond = self.substitute(cond);
+                let cond = if self.keep_raw_and_zf {
+                    self.keep_raw_and_zf = false;
+                    cond
+                } else {
+                    self.substitute(cond)
+                };
                 let target = disasm::direct_target(&inst).unwrap_or(next);
                 match self.arena.as_const(cond) {
                     Some(0) => Step::Next(next),
@@ -2453,6 +2527,9 @@ impl<'a> Emulator<'a> {
         }
         for r in crate::ir::expr::GPRS {
             let v = self.state.reg(r);
+            if crate::ir::expr::looks_like_packed_flags(&self.arena, v) {
+                continue;
+            }
             let n = self.substitute(v);
             if n != v {
                 self.state.set_reg(r, n);
@@ -2471,6 +2548,10 @@ impl<'a> Emulator<'a> {
                 let addr = base.wrapping_add(off);
                 match self.state.mem.get(&addr).copied() {
                     Some(crate::vm::state::Byte::Sym { expr, index }) => {
+                        if crate::ir::expr::looks_like_packed_flags(&self.arena, expr) {
+                            off += 1;
+                            continue;
+                        }
                         let n = self.substitute(expr);
                         if n != expr {
                             if let Some(c) = self.arena.as_const(n) {
@@ -2492,6 +2573,7 @@ impl<'a> Emulator<'a> {
             }
         }
     }
+
 
     /// Record an instruction verbatim and make its effects opaque. The instruction is not modelled: it is kept as bytes so lowering can re-emit it, and its register/flag results become opaques so nothing downstream assumes a stale value.
     fn box_instruction(&mut self, inst: &Instruction, ip: u64, next: u64) -> Step {
@@ -2612,7 +2694,15 @@ impl<'a> Emulator<'a> {
                 if nx == x && ny == y {
                     r
                 } else {
-                    self.arena.bin(op, nx, ny)
+                    // `and r14d, 1` interned with bin_raw (packed word from a
+                    // predecessor). Rebuilding via `bin` would bit_at it into CF.
+                    let flag_bit = op == crate::ir::expr::BinOp::And
+                        && matches!(self.arena.as_const(ny), Some(1 | 0x40 | 0x80 | 4 | 0x10));
+                    if flag_bit {
+                        self.arena.bin_raw(op, nx, ny)
+                    } else {
+                        self.arena.bin(op, nx, ny)
+                    }
                 }
             }
             crate::ir::expr::Op::Un(op, x) => {
@@ -3035,6 +3125,7 @@ impl<'a> Emulator<'a> {
             event.append_roots(&mut roots);
         }
         roots.extend(retained.iter().copied());
+        roots.extend(self.block_entry_gprs.values().copied());
 
         let remap = self.arena.compact(&roots);
         let max_depth = self.arena.last_compaction_max_depth();
@@ -3051,6 +3142,11 @@ impl<'a> Emulator<'a> {
             *root = *remap
                 .get(root)
                 .expect("retained root missing from arena compaction map");
+        }
+        for v in self.block_entry_gprs.values_mut() {
+            if let Some(&n) = remap.get(v) {
+                *v = n;
+            }
         }
         self.subst_memo.clear();
         self.pin_dep.clear();
