@@ -474,7 +474,7 @@ fn an_external_call_target_is_unchanged_by_compaction() {
 
 // Call redirection through retargeted trampolines
 
-/// A direct call to a retargeted trampoline names the devirtualized body instead. Recovery folds a call to a virtualized function to that function's *trampoline*, which `write_devirt` overwrites with `jmp <body>`.
+/// A direct call to a retargeted trampoline still names the original entry. write-devirt overwrites the trampoline with `jmp <body>`; callers keep that VA so they run the native prologue.
 #[test]
 fn a_direct_call_to_a_retargeted_trampoline_names_the_body() {
     let layout = FrameLayout::new(0, 0, true);
@@ -506,8 +506,8 @@ fn a_direct_call_to_a_retargeted_trampoline_names_the_body() {
     let text = disasm_bytes(&bytes, 0x1402c4fb8);
     assert_eq!(
         text,
-        vec!["call 00000001402C1370h"],
-        "the call should reach the body, not the trampoline"
+        vec!["call 0000000140002BECh"],
+        "the call should name the trampoline, not the recovered body"
     );
 }
 

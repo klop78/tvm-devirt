@@ -1787,10 +1787,12 @@ pub(crate) fn emit_call(
     pos: usize,
     img: ImageRange,
     layout: &FrameLayout,
-    redirect: &CallRedirects,
+    _redirect: &CallRedirects,
 ) -> Result<()> {
     match target {
-        CallTarget::Direct(a) => asm.call(redirect.resolve(*a as u64))?,
+        // write-devirt still jmps trampoline E9 to body; inter-function calls keep
+        // the original entry so they run the native prologue.
+        CallTarget::Direct(a) => asm.call(*a as u64)?,
         CallTarget::Import { slot } => {
             // call qword ptr [slot] — the IAT entry the real code uses.
             let a = *slot as i64;
