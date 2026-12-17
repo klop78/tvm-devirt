@@ -167,6 +167,7 @@ pub(crate) fn emit_terminator(
     layout: &FrameLayout,
     next: Option<BlockId>,
     redirect: &CallRedirects,
+    pe: Option<&PeFile>,
 ) -> Result<()> {
     // Resolve a target to a label, dropping it when it is the fallthrough.
     let jump_lbl = |tgt: &BlockId| -> Option<CodeLabel> {
@@ -204,6 +205,21 @@ pub(crate) fn emit_terminator(
             emit_moves(asm, &strip_rsp(moves), layout)?;
             if let Some(lbl) = jump_lbl(tgt) {
                 asm.jmp(lbl)?;
+            }
+        }
+        Terminator::JumpText(tgt) => {
+            // Guest `.text` island after the VM (CV `mov al,1` / `add rsp`
+            // / `pop` / `ret`). Recovery stops at JumpText and never
+            // evaluates these bytes; they are copied verbatim after our
+            // frame is gone. The wrapper prologue at the original entry
+            // still ran, so the island's own epilogue is required.
+            emit_moves(asm, &strip_rsp(moves), layout)?;
+            emit_restores(asm, layout)?;
+            if layout.frame_size > 0 {
+                asm.add(rsp, layout.frame_size as i32)?;
+            }
+            if !inline_text_island(asm, pe, tgt.handler)? {
+                asm.jmp(tgt.handler)?;
             }
         }
         Terminator::Adopted { taken, not_taken } => {
@@ -396,6 +412,54 @@ pub(crate) fn emit_terminator(
     }
     Ok(())
 }
+
+/// Copy the original `.text` island at `start` (through its `ret`) into `asm`.
+///
+/// These bytes are guest code, not VM handlers: recovery never evaluates them.
+/// RIP-relative or non-straight-line islands stay as `jmp start`.
+fn inline_text_island(asm: &mut CodeAssembler, pe: Option<&PeFile>, start: u64) -> Result<bool> {
+    let Some(pe) = pe else {
+        return Ok(false);
+    };
+    const MAX: usize = 64;
+    let Some(bytes) = pe.read_va(start, MAX) else {
+        return Ok(false);
+    };
+    let mut dec = iced_x86::Decoder::with_ip(64, bytes, start, iced_x86::DecoderOptions::NONE);
+    let mut insts: Vec<iced_x86::Instruction> = Vec::new();
+    while dec.can_decode() && insts.len() < 16 {
+        let inst = dec.decode();
+        if inst.is_invalid() {
+            return Ok(false);
+        }
+        if inst.is_ip_rel_memory_operand() {
+            return Ok(false);
+        }
+        match inst.flow_control() {
+            iced_x86::FlowControl::Return => {
+                insts.push(inst);
+                break;
+            }
+            iced_x86::FlowControl::Next => insts.push(inst),
+            _ => return Ok(false),
+        }
+    }
+    if !matches!(
+        insts.last().map(|i| i.flow_control()),
+        Some(iced_x86::FlowControl::Return)
+    ) {
+        return Ok(false);
+    }
+    for inst in insts {
+        let mut inst = inst;
+        inst.set_ip(0);
+        asm.add_instruction(inst).map_err(|e| {
+            anyhow::anyhow!("inlining .text island at {start:#x} failed to encode: {e}")
+        })?;
+    }
+    Ok(true)
+}
+
 
 /// Registers the branch reads at the end of `b`.
 ///

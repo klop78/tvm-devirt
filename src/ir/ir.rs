@@ -26,6 +26,10 @@ impl std::fmt::Display for BlockId {
 pub enum Terminator {
     /// Unconditional continuation to another virtual block.
     Jump(BlockId),
+    /// 15 GPR + one popfq, TOS in `.text`. Recovery stops; codegen copies
+    /// that island (or `jmp`s it) after tearing down its own frame.
+    /// Distinct from [`Terminator::Jump`] so fallthrough omission does not apply.
+    JumpText(BlockId),
     /// Two-way branch recovered by pinning a flag bit.
     Branch {
         /// The guest predicate, in the owning [`Cfg`]'s arena.
@@ -254,6 +258,7 @@ impl Cfg {
     pub fn successors(b: &Block) -> Vec<BlockId> {
         match &b.terminator {
             Terminator::Jump(t) => vec![*t],
+            Terminator::JumpText(_) => Vec::new(),
             Terminator::Branch {
                 taken, not_taken, ..
             } => vec![*taken, *not_taken],
@@ -269,6 +274,7 @@ impl Cfg {
 pub fn terminator_kind(t: &Terminator) -> &'static str {
     match t {
         Terminator::Jump(_) => "jump",
+        Terminator::JumpText(_) => "jump-text",
         Terminator::Branch { .. } => "branch",
         Terminator::Switch { .. } => "switch",
         Terminator::Return { .. } => "return",

@@ -76,6 +76,7 @@ pub fn cmd_cfg(
         );
         match &b.terminator {
             ir::Terminator::Jump(t) => println!("jmp {t}"),
+            ir::Terminator::JumpText(t) => println!("jmp-text {t}"),
             ir::Terminator::Branch {
                 taken,
                 not_taken,
@@ -309,6 +310,7 @@ pub fn cmd_lower(
         }
         match &b.terminator {
             ir::Terminator::Jump(t) => println!("    jmp {t}"),
+            ir::Terminator::JumpText(t) => println!("    jmp-text {t}"),
             ir::Terminator::Branch {
                 taken, not_taken, ..
             } => {

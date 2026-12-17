@@ -29,6 +29,7 @@ pub fn describe_stop(emu: &lift::Emulator, stop: &lift::Stop) -> String {
             "native branch at {site:#x} on {} -> {taken:#x} / {not_taken:#x}",
             fmt_ref(&emu.arena, *predicate)
         ),
+        lift::Stop::JumpText { site, dest } => format!("jump-text at {site:#x} -> {dest:#x}"),
         lift::Stop::Return { site, dest } => {
             format!("return at {site:#x} to {}", fmt_ref(&emu.arena, *dest))
         }

@@ -527,7 +527,7 @@ pub fn emit_function_full(
         // Boundary moves and terminator.
         let moves = regalloc::reconcile(b, alloc);
         emit_terminator(
-            &mut asm, alloc, b, &moves, &label_of, &layout, next_id, redirect,
+            &mut asm, alloc, b, &moves, &label_of, &layout, next_id, redirect, Some(pe),
         )?;
         // Did this block emit anything? If not, the next block's label would share an
         // instruction with this one's.

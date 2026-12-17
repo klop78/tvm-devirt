@@ -275,6 +275,9 @@ pub enum Stop {
         taken: u64,
         not_taken: u64,
     },
+    /// 15 GPR + one popfq, TOS in `.text` (table[0x3BE]). Recovery stops;
+    /// codegen copies that island (or `jmp`s it) after tearing down its frame.
+    JumpText { site: u64, dest: u64 },
     /// `ret` with a concrete/symbolic destination: the function returned.
     Return { site: u64, dest: Ref },
     /// Instruction the lifter does not model.
@@ -1552,11 +1555,8 @@ impl<'a> Emulator<'a> {
         self.trace.iter().skip(skip).copied().collect()
     }
 
-    /// CV VM_EXIT restores the machine GPRs/flags then `ret`. A guest CALL is
-    /// also a `ret`, but to an IAT slot or a native trampoline, without this
-    /// teardown. Shape: `pop r64` of every GPR except RSP, then two `popfq`.
-    /// A single `popfq` is the CALL prologue, not VM_EXIT.
-    fn ret_after_ctx_teardown(&self, ip: u64) -> bool {
+    /// Count trailing `pop r64` (every GPR except RSP) and `popfq` before `ip`.
+    fn ret_teardown_shape(&self, ip: u64) -> (u32, usize) {
         const NEED: [Reg; 15] = [
             Reg::Rax,
             Reg::Rcx,
@@ -1594,29 +1594,70 @@ impl<'a> Emulator<'a> {
                 Mnemonic::Pop => {
                     saw_pop = true;
                     let Some((r, _, w)) = decode_reg(inst.op0_register()) else {
-                        return false;
+                        return (popfq, 0);
                     };
                     if w != Width::W64 || r == Reg::Rsp {
-                        return false;
+                        return (popfq, 0);
                     }
                     pops.insert(r);
                 }
                 _ => break,
             }
         }
-        popfq >= 2 && NEED.iter().all(|r| pops.contains(r))
+        let n = NEED.iter().filter(|r| pops.contains(r)).count();
+        (popfq, n)
     }
 
-    /// `dest` of a `ret`/`jmp [mem]` is a guest CALL: IAT slot, or executable
-    /// code that is not a VM handler. Mid-VM `ret` to another handler is not.
-    fn is_guest_ret_callee(&self, dest: Ref) -> bool {
+    /// CV VM_EXIT: 15 GPR pops then two `popfq`.
+    fn ret_after_ctx_teardown(&self, ip: u64) -> bool {
+        let (popfq, n) = self.ret_teardown_shape(ip);
+        popfq >= 2 && n == 15
+    }
+
+    /// 15 GPR pops + one `popfq`: still inside the wrapper unless TOS+8 is a
+    /// VM-section resume (real VM_CALL).
+    fn ret_after_one_popfq_teardown(&self, ip: u64) -> bool {
+        let (popfq, n) = self.ret_teardown_shape(ip);
+        popfq == 1 && n == 15
+    }
+
+    fn tos_plus_8_va(&mut self) -> Option<u64> {
+        let sp = self.state.reg(Reg::Rsp);
+        let c = self.arena.as_const(sp)?;
+        let addr = self.arena.constant(c, Width::W64);
+        let v = self.load(addr, Width::W64, 0);
+        let v = self.substitute(v);
+        self.arena.as_const(v)
+    }
+
+    fn tos_plus_8_is_vm_resume(&mut self) -> bool {
+        matches!(self.tos_plus_8_va(), Some(t) if self.in_vm(t))
+    }
+
+    fn tos_plus_8_executable(&mut self) -> bool {
+        matches!(self.tos_plus_8_va(), Some(t) if self.pe.is_executable(t))
+    }
+
+    /// Guest CALL via `ret`: IAT, or TOS executable and TOS+8 in the VM
+    /// section (callee + CV resume). table[0x3BE] plants only a `.text` TOS
+    /// with no resume — that is [`Stop::JumpText`], not a Call.
+    /// Images with no VM section (unit tests) keep the dual-executable rule.
+    fn is_guest_ret_callee(&mut self, dest: Ref) -> bool {
         if self.iat_slot_of(dest).is_some() {
             return true;
         }
         let Some(t) = self.arena.as_const(dest) else {
             return false;
         };
-        self.pe.is_executable(t) && !self.in_vm(t)
+        if !self.pe.is_executable(t) || self.in_vm(t) {
+            return false;
+        }
+        let has_vm = self.vm_range.1 > self.vm_range.0;
+        if has_vm {
+            self.tos_plus_8_is_vm_resume()
+        } else {
+            self.tos_plus_8_executable()
+        }
     }
 
     fn iat_slot_of(&self, dest: Ref) -> Option<u64> {
@@ -2186,6 +2227,7 @@ impl<'a> Emulator<'a> {
 
             M::Jmp => {
                 if let Some(t) = disasm::direct_target(&inst) {
+                    // Stay in this block through `.text` and back into the VM.
                     return Step::Next(t);
                 }
                 // CV plants a callee then `jmp [IAT]` the same way it uses `ret`.
@@ -2413,8 +2455,17 @@ impl<'a> Emulator<'a> {
                 if self.is_guest_ret_callee(dest) {
                     return self.guest_call_via_ret(ip, dest);
                 }
+                // 15 GPR + one popfq, TOS in .text: stop; codegen copies the island.
+                if self.ret_after_one_popfq_teardown(ip) {
+                    if let Some(t) = self.arena.as_const(dest) {
+                        if self.pe.is_executable(t) && !self.in_vm(t) {
+                            return Step::Stopped(Stop::JumpText { site: ip, dest: t });
+                        }
+                    }
+                }
                 Step::Stopped(Stop::Return { site: ip, dest })
             }
+
 
             // CET feature probe. `rdsspq` retires as a NOP without shadow stacks, leaving the destination untouched; TVM zeroes the register first and tests it afterwards.
             M::Rdsspq | M::Rdsspd => {
@@ -3965,6 +4016,43 @@ mod cv_ret_tests {
         }
     }
 
+    /// `.text` at START plus a `.vlizer` section so `in_vm` is not always false.
+    fn pe_with_vm(text: &[u8], vm: &[u8]) -> PeFile {
+        let mut data = vec![0u8; 0x600];
+        data[0x200..0x200 + text.len()].copy_from_slice(text);
+        data[0x400..0x400 + vm.len()].copy_from_slice(vm);
+        PeFile {
+            data,
+            image_base: IMAGE_BASE,
+            entry_point_rva: 0x1000,
+            size_of_image: 0x3000,
+            sections: vec![
+                Section {
+                    name: ".text".into(),
+                    virtual_address: 0x1000,
+                    virtual_size: 0x100,
+                    raw_address: 0x200,
+                    raw_size: 0x100,
+                    characteristics: 0x2000_0000,
+                },
+                Section {
+                    name: ".vlizer".into(),
+                    virtual_address: 0x2000,
+                    virtual_size: 0x100,
+                    raw_address: 0x400,
+                    raw_size: 0x100,
+                    characteristics: 0x2000_0000,
+                },
+            ],
+            opt_header_offset: 0,
+            section_table_offset: 0,
+            file_alignment: 0x200,
+            section_alignment: 0x1000,
+            size_of_headers: 0x200,
+            loader_bound: Vec::new(),
+        }
+    }
+
     /// pop r8..r15, rdi, rsi, rbp, rbx, rdx, rcx, rax, popfq, popfq, retn 0
     const TEARDOWN: &[u8] = &[
         0x41, 0x58, 0x41, 0x59, 0x41, 0x5a, 0x41, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e,
@@ -3997,8 +4085,30 @@ mod cv_ret_tests {
     }
 
     #[test]
-    fn a_ret_after_one_popfq_is_a_guest_call() {
-        // Same GPR pops as VM_EXIT, but only one popfq: CALL prologue.
+    fn a_ret_after_one_popfq_to_text_without_resume_is_jump_text() {
+        let mut teardown = TEARDOWN.to_vec();
+        let i = teardown.iter().position(|&b| b == 0x9d).unwrap();
+        teardown.remove(i);
+        // Island in `.text`; teardown runs from `.vlizer` so pops stay modelled.
+        let pe = pe_with_vm(&[0x90, 0xc3], &teardown);
+        let mut emu = Emulator::with_vm_section(&pe, STACK, ".vlizer");
+        seed_stack(&mut emu, 20);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        let dest_addr = sp.wrapping_add(16 * 8);
+        let dest = emu.arena.constant(START, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, dest_addr, dest, Width::W64);
+        let vm = IMAGE_BASE + 0x2000;
+        let stop = emu.run(vm, 64);
+        assert!(
+            matches!(stop, Stop::JumpText { dest, .. } if dest == START),
+            "3BE ret is JumpText into .text, got {stop:?}"
+        );
+        assert!(emu.events.iter().all(|e| !matches!(e, Event::Call { .. })));
+    }
+    #[test]
+    fn a_ret_after_one_popfq_with_two_executable_slots_is_a_guest_call() {
         let mut code = TEARDOWN.to_vec();
         let i = code.iter().position(|&b| b == 0x9d).unwrap();
         code.remove(i);
@@ -4007,15 +4117,17 @@ mod cv_ret_tests {
         seed_stack(&mut emu, 20);
         let rsp = emu.state.reg(Reg::Rsp);
         let sp = emu.arena.as_const(rsp).unwrap();
-        // 15 GPR pops + 1 popfq then ret pops dest.
         let dest_addr = sp.wrapping_add(16 * 8);
         let dest = emu.arena.constant(START, Width::W64);
+        let resume = emu.arena.constant(START + 8, Width::W64);
         emu.state
             .store_concrete(&emu.arena, dest_addr, dest, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, dest_addr.wrapping_add(8), resume, Width::W64);
         let stop = emu.run(START, 64);
         assert!(
             emu.events.iter().any(|e| matches!(e, Event::Call { .. })),
-            "one popfq must be a Call, got {stop:?}"
+            "TOS and TOS+8 executable must be a Call, got {stop:?}"
         );
     }
 
@@ -4405,6 +4517,7 @@ mod vmx_boxing_tests {
         }
     }
 }
+
 
 /// Whether `entry` is a routine that cannot return, by inspecting its body. Recognises the MSVC noreturn wrapper: straight-line setup, a call, and `int3` in the slot where the return would land.
 fn callee_never_returns(pe: &PeFile, entry: u64) -> bool {

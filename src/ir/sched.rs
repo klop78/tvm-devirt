@@ -444,7 +444,7 @@ pub fn schedule_counted(cfg: &Cfg) -> (Vec<SchedBlock>, usize) {
         removed += eliminate_dead_with(sb, &escapes);
     }
     merge_identical_returns(&mut out);
-    thread_empty_jumps(&mut out);
+    thread_empty_jumps(&mut out, cfg.vm_range);
     let out = drop_unreachable(out);
     (out, removed)
 }
@@ -461,6 +461,7 @@ fn successors_of(t: &crate::ir::Terminator) -> Vec<crate::ir::BlockId> {
             targets.clone()
         }
         Terminator::Return { .. }
+        | Terminator::JumpText(_)
         | Terminator::TailCall { .. }
         | Terminator::Unresolved { .. }
         | Terminator::AdoptedReturn => Vec::new(),
@@ -493,10 +494,16 @@ fn drop_unreachable(blocks: Vec<SchedBlock>) -> Vec<SchedBlock> {
         .collect()
 }
 
-fn thread_empty_jumps(blocks: &mut [SchedBlock]) {
+fn thread_empty_jumps(blocks: &mut [SchedBlock], vm: (u64, u64)) {
     /// Where this block forwards to, if standing in for it changes nothing.
-    fn forwards_to(sb: &SchedBlock) -> Option<BlockId> {
+    /// JumpText has no recovered `.text` block; a handler outside the VM
+    /// with an empty body is still not a no-op jump to thread through.
+    fn forwards_to(sb: &SchedBlock, vm: (u64, u64)) -> Option<BlockId> {
         if !sb.instrs.is_empty() {
+            return None;
+        }
+        let h = sb.id.handler;
+        if vm.1 > vm.0 && !(vm.0..vm.1).contains(&h) {
             return None;
         }
         // An exit is a no-op if the value is already in its target register. RSP
@@ -515,7 +522,7 @@ fn thread_empty_jumps(blocks: &mut [SchedBlock]) {
 
     let target_of: HashMap<BlockId, BlockId> = blocks
         .iter()
-        .filter_map(|sb| forwards_to(sb).map(|t| (sb.id, t)))
+        .filter_map(|sb| forwards_to(sb, vm).map(|t| (sb.id, t)))
         .collect();
 
     // Follow chains to their end. The bound prevents malformed empty-block cycles
@@ -534,6 +541,7 @@ fn thread_empty_jumps(blocks: &mut [SchedBlock]) {
     for sb in blocks.iter_mut() {
         match &mut sb.terminator {
             Terminator::Jump(t) | Terminator::Backedge { target: t } => *t = resolve(*t),
+            Terminator::JumpText(t) => *t = resolve(*t),
             Terminator::Branch {
                 taken, not_taken, ..
             }
@@ -691,6 +699,7 @@ fn merge_identical_returns(blocks: &mut [SchedBlock]) {
     for sb in blocks.iter_mut() {
         match &mut sb.terminator {
             Terminator::Jump(t) | Terminator::Backedge { target: t } => *t = redirect(*t),
+            Terminator::JumpText(t) => *t = redirect(*t),
             Terminator::Branch {
                 taken, not_taken, ..
             }
@@ -3095,7 +3104,7 @@ mod tests {
             empty_sb(bid(0x40), Vec::new(), Terminator::AdoptedReturn),
         ];
         let mut threaded = blocks.clone();
-        thread_empty_jumps(&mut threaded);
+        thread_empty_jumps(&mut threaded, (0, 0));
         assert!(
             matches!(threaded[0].terminator, Terminator::Jump(t) if t == bid(0x40)),
             "the entry must jump straight past both empty blocks, got {:?}",
@@ -3124,7 +3133,7 @@ mod tests {
             ),
             empty_sb(bid(0x30), Vec::new(), Terminator::AdoptedReturn),
         ];
-        thread_empty_jumps(&mut blocks);
+        thread_empty_jumps(&mut blocks, (0, 0));
         assert!(
             matches!(blocks[0].terminator, Terminator::Jump(t) if t == bid(0x20)),
             "the exit move has to happen, so the block cannot be skipped, got {:?}",
@@ -3144,7 +3153,7 @@ mod tests {
             empty_sb(bid(0x20), rsp_only(), Terminator::Jump(bid(0x30))),
             empty_sb(bid(0x30), rsp_only(), Terminator::Jump(bid(0x20))),
         ];
-        thread_empty_jumps(&mut blocks);
+        thread_empty_jumps(&mut blocks, (0, 0));
         // Whichever end it settles on, it must have stopped.
         assert!(matches!(blocks[0].terminator, Terminator::Jump(_)));
     }

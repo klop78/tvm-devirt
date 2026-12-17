@@ -292,7 +292,9 @@ impl<'a> Explorer<'a> {
                 &mut entry_params,
             );
             // Recorded before `stop` is consumed below.
-            let returning = matches!(stop, Stop::Return { .. });
+            // JumpText is the same 3BE teardown as Return: context already
+            // copied into machine GPRs, slots hold residue.
+            let returning = matches!(stop, Stop::Return { .. } | Stop::JumpText { .. });
             let cost = task.emu.steps - before;
             total_steps += cost;
 
@@ -379,6 +381,14 @@ impl<'a> Explorer<'a> {
                         taken: id_t,
                         not_taken: id_n,
                     }
+                }
+                Stop::JumpText { dest, .. } => {
+                    // Guest `.text` island is copied at emit time, not recovered.
+                    // Do not queue a second block.
+                    Terminator::JumpText(BlockId {
+                        handler: dest,
+                        vip: None,
+                    })
                 }
                 Stop::Backedge { target, vip, .. } => {
                     let id = BlockId {
@@ -604,6 +614,7 @@ impl<'a> Explorer<'a> {
                 resume_at(queue, *t);
                 Some(Terminator::Jump(*t))
             }
+            Terminator::JumpText(t) => Some(Terminator::JumpText(*t)),
             Terminator::Branch {
                 predicate,
                 taken,
@@ -1271,6 +1282,7 @@ pub fn validate(cfg: &Cfg) -> CfgIssues {
             Terminator::Return { .. }
                 | Terminator::AdoptedReturn
                 | Terminator::TailCall { .. }
+                | Terminator::JumpText(_)
                 | Terminator::Unresolved { .. }
         ) {
             exits.push(b.id);
