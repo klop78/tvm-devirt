@@ -371,25 +371,24 @@ pub fn write_devirt(
     let new_size = align_up_u32(va_start + vsize, sa as u32);
     write_u32_at(&mut out, size_off, new_size);
 
-    // patch the trampolines.
+    // Patch the E9 into the VM. CV wrappers keep their native prologue;
+    // only the jump into `.vlizer` is retargeted.
     for (idx, entry) in entries.iter().enumerate() {
         let Some(off) = offsets[idx] else { continue };
+        let patch_va = entry.patch_va;
         let tramp_off = match pe
-            .va_to_rva(entry.trampoline_va)
+            .va_to_rva(patch_va)
             .and_then(|rva| pe.section_for_rva(rva))
-            .map(|s| {
-                s.raw_address + (entry.trampoline_va - pe.image_base) as u32 - s.virtual_address
-            }) {
+            .map(|s| s.raw_address + (patch_va - pe.image_base) as u32 - s.virtual_address)
+        {
             Some(o) => o as usize,
             None => continue,
         };
 
         let devirt_va = devirt_base_va + off as u64;
-        let tramp_va = entry.trampoline_va;
-        // Patch: E9 <rel32> where rel32 = devirt_va - (tramp_va + 5)
-        let rel: i64 = devirt_va as i64 - (tramp_va as i64 + 5);
+        // Patch: E9 <rel32> where rel32 = devirt_va - (patch_va + 5)
+        let rel: i64 = devirt_va as i64 - (patch_va as i64 + 5);
         if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
-            // More than 2 GiB away; can't use a rel32 JMP, Skip.
             continue;
         }
         out[tramp_off] = 0xE9;

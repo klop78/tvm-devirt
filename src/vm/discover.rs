@@ -89,13 +89,12 @@ fn function_start_before(pe: &PeFile, e9: u64) -> u64 {
     best
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmEntry {
-    /// VA to recover from and to patch with `jmp` to the emitted body.
-    ///
-    /// TVM: the `E9` itself (function start). CV: the `.pdata` function that
-    /// contains the `E9` into the VM, which may sit after a native prologue.
+    /// Function start: recover from here (CV native prologue, then E9 into VM).
     pub trampoline_va: u64,
+    /// The `E9` into the VM. Writeback patches this instruction, leaving any
+    /// preceding prologue in place.
+    pub patch_va: u64,
     /// VA inside the VM section that the trampoline jumps to.
     pub vm_entry_va: u64,
     /// Number of `int3` bytes directly following the `E9 rel32`.
@@ -147,6 +146,7 @@ pub fn find_vm_entries(pe: &PeFile, vm_section: &str) -> Vec<VmEntry> {
             };
             out.push(VmEntry {
                 trampoline_va: va,
+                patch_va: va,
                 vm_entry_va: target,
                 int3_padding: padding,
             });
@@ -197,14 +197,15 @@ pub fn find_vm_entries(pe: &PeFile, vm_section: &str) -> Vec<VmEntry> {
         };
         out.push(VmEntry {
             trampoline_va: fn_begin,
+            patch_va: fn_begin,
             vm_entry_va,
             int3_padding: 0, // no E9 of its own
         });
     }
 
-    // CV: the E9 into the VM is often after a native prologue. Recover and
-    // patch at the instruction after the preceding int3 pad, not the interior
-    // jump. Stable sort keeps the first in-function E9 as `vm_entry_va`.
+    // CV: the E9 into the VM is often after a native prologue. Walk back to
+    // the function start for recovery; `patch_va` stays on the E9.
+    // Stable sort keeps the first in-function E9 as `vm_entry_va`.
     for e in &mut out {
         if e.int3_padding == 0 {
             e.trampoline_va = function_start_before(pe, e.trampoline_va);
