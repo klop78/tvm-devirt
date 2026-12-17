@@ -258,6 +258,11 @@ impl<'a> Scheduler<'a> {
                 continue;
             }
             stack.push((cur, true));
+            // Packed RFLAGS is one guest word (`and r14d, 1`). Expanding the
+            // Or/Shl tree would emit the inner Ult/Eq leaves as extra IR.
+            if crate::ir::expr::looks_like_packed_flags_word(self.arena, cur) {
+                continue;
+            }
             for c in self.arena.children(cur) {
                 if !self.placed.contains_key(&c) {
                     stack.push((c, false));
@@ -275,9 +280,20 @@ impl<'a> Scheduler<'a> {
         self.placed[&r]
     }
 
-    /// Emit the single operation for `r`, whose operands are already scheduled.
     fn emit(&mut self, r: Ref) -> Operand {
         let width = self.arena.width(r);
+        if crate::ir::expr::looks_like_packed_flags_word(self.arena, r)
+            && !matches!(self.arena.op(r), Op::Param(..) | Op::InitReg(_))
+        {
+            let dst = self.fresh();
+            self.instrs.push(Instr::Opaque {
+                dst,
+                tag: "rflags",
+                width,
+                at: None,
+            });
+            return Operand::Val(dst);
+        }
         match *self.arena.op(r) {
             // Leaves cost nothing: they name a value that already exists.
             // A constant inside the stack window is a pinned stack address, not a
