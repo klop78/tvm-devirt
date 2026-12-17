@@ -305,10 +305,19 @@ impl<'a> Explorer<'a> {
 
             let terminator = match stop {
                 Stop::Return { dest, .. } => match task.emu.arena.as_const(dest) {
-                    // The VM leaves a function by jumping to the concrete
-                    // address of the next routine; a symbolic destination is a
-                    // real return to the caller.
-                    Some(t) if self.pe.is_executable(t) => Terminator::TailCall { target: t },
+                    // Concrete dest is a tail into another native function only
+                    // when it is a pdata start. Junk `.text` pads (1683) stay Return.
+                    Some(t)
+                        if self.pe.is_executable(t)
+                            && task
+                                .emu
+                                .pe
+                                .function_table()
+                                .iter()
+                                .any(|&(begin, _)| begin == t) =>
+                    {
+                        Terminator::TailCall { target: t }
+                    }
                     _ => Terminator::Return { dest },
                 },
                 Stop::SymbolicBranch { site, dest } => {
