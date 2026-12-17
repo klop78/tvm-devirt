@@ -996,6 +996,22 @@ impl<'a> Emulator<'a> {
         Region::Guest
     }
 
+    fn is_guest_rax_slot(&self, addr: u64) -> bool {
+        let Some(base) = self.guest_ctx.or(self.cv_ctx_base) else {
+            return false;
+        };
+        let layout = self.guest_layout.unwrap_or(LAYOUTS[0]);
+        layout.slot(base, Reg::Rax) == Some(addr)
+    }
+
+    fn slot_holds_call_ret(&mut self, addr: u64) -> bool {
+        matches!(
+            self.read_slot(addr).map(|v| self.arena.op(v)),
+            Some(Op::Opaque("call_ret", _))
+        )
+    }
+
+
     /// Read x86 register, honouring partial-register widths.
     fn read_reg(&mut self, reg: Register) -> Ref {
         if reg == Register::None {
@@ -1267,6 +1283,15 @@ impl<'a> Emulator<'a> {
                         self.unwind_slot = Some(v);
                     }
                 }
+            }
+            // A returning guest call left `call_ret` in the image's RAX slot.
+            // Handler bytecode constants (`mov r8, 4Ah`) must not replace it:
+            // later blocks would compare that constant instead of the tick.
+            if self.is_guest_rax_slot(a)
+                && self.arena.as_const(value).is_some()
+                && self.slot_holds_call_ret(a)
+            {
+                return;
             }
             self.state.store_concrete(&self.arena, a, value, width);
 
