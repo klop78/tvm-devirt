@@ -22,9 +22,19 @@ pub fn cmd_write_devirt(
     timeout: u64,
     vm_section: &str,
     jobs: Option<usize>,
+    only: &[u64],
 ) -> Result<()> {
     let pe = pe::PeFile::load(input)?;
-    let entries = discover::find_vm_entries(&pe, vm_section);
+    let mut entries = discover::find_vm_entries(&pe, vm_section);
+    if !only.is_empty() {
+        let want: std::collections::HashSet<u64> = only.iter().copied().collect();
+        let before = entries.len();
+        entries.retain(|e| want.contains(&e.trampoline_va));
+        anyhow::ensure!(
+            !entries.is_empty(),
+            "no discovered trampoline matches --entry (had {before} candidates)"
+        );
+    }
     let jobs = jobs.unwrap_or_else(default_jobs).max(1);
     eprintln!(
         "devirtualizing {} functions… ({jobs} at a time)",

@@ -150,7 +150,7 @@ enum Cmd {
         #[arg(long, default_value = vm::DEFAULT_VM_SECTION)]
         vm_section: String,
     },
-    /// Devirtualize all functions and write a patched binary.
+    /// Devirtualize recovered functions and write a patched binary.
     WriteDevirt {
         input: PathBuf,
         output: PathBuf,
@@ -165,6 +165,9 @@ enum Cmd {
         /// Functions to recover concurrently. Defaults to `min(cores, 8)`.
         #[arg(long)]
         jobs: Option<usize>,
+        /// Recover and patch only this trampoline VA. Repeatable.
+        #[arg(long, value_parser = parse_u64)]
+        entry: Vec<u64>,
     },
     /// Devirtualize one function into x86 machine code.
     Devirt {
@@ -270,7 +273,8 @@ fn main() -> Result<()> {
             timeout,
             vm_section,
             jobs,
-        } => cmd_write_devirt(&input, &output, steps, timeout, &vm_section, jobs),
+            entry,
+        } => cmd_write_devirt(&input, &output, steps, timeout, &vm_section, jobs, &entry),
         Cmd::Devirt {
             input,
             va,
