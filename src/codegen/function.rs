@@ -429,6 +429,13 @@ pub fn plan_frame(blocks: &[SchedBlock], allocs: &[Alloc]) -> FrameLayout {
     FrameLayout::full(frame_lo, spill_slots, has_calls, saves, stack_args)
 }
 
+/// Layout for a body jumped to after the native prologue already `sub rsp`.
+pub fn plan_guest_frame(blocks: &[SchedBlock], allocs: &[Alloc]) -> FrameLayout {
+    let spill_slots = allocs.iter().map(|a| a.slots).max().unwrap_or(0);
+    let stack_args = blocks.iter().map(sched::stack_arg_count).max().unwrap_or(0);
+    FrameLayout::existing_guest(spill_slots, stack_args)
+}
+
 /// Emit a function with no call redirection.
 ///
 /// The single-function paths emit at a synthetic base and never patch trampolines, so
@@ -451,13 +458,39 @@ pub fn emit_function_full(
     pe: &PeFile,
     redirect: &CallRedirects,
 ) -> Result<EmittedFn> {
+    emit_function_full_with(
+        cfg,
+        blocks,
+        allocs,
+        base_va,
+        pe,
+        redirect,
+        false,
+    )
+}
+
+/// `reuse_guest_frame`: no synthesized `sub rsp`; `Frame(o)` is `[rsp+o]` at
+/// the RSP the native prologue left (write-devirt).
+pub fn emit_function_full_with(
+    cfg: &Cfg,
+    blocks: &[SchedBlock],
+    allocs: &[Alloc],
+    base_va: u64,
+    pe: &PeFile,
+    redirect: &CallRedirects,
+    reuse_guest_frame: bool,
+) -> Result<EmittedFn> {
     if blocks.is_empty() {
         bail!("no blocks to emit");
     }
     let img = ImageRange::of(pe);
 
     // The layout carries the image range so that `emit_mov_imm`, which is reached through half a dozen helpers that all already take a layout, can materialise an image address as a RIP-relative `lea` instead of an absolute immediate.
-    let mut layout = plan_frame(blocks, allocs);
+    let mut layout = if reuse_guest_frame {
+        plan_guest_frame(blocks, allocs)
+    } else {
+        plan_frame(blocks, allocs)
+    };
     layout.img = img;
     let layout = layout;
 
@@ -548,7 +581,11 @@ pub fn emit_function_full(
     // Measure the prologue by decoding what was actually emitted.
     let prologue = measure_prologue(&bytes, &layout);
 
-    Ok(EmittedFn { bytes, prologue })
+    Ok(EmittedFn {
+        bytes,
+        prologue,
+        reuse_guest_frame,
+    })
 }
 
 /// A function's emitted bytes together with what unwinding it needs to know.
@@ -558,6 +595,10 @@ pub struct EmittedFn {
     /// instruction ends (i.e. where the *next* instruction starts). These are
     /// measured from the assembled output, not predicted, so they are always exact.
     pub prologue: Vec<PrologueInstr>,
+    /// Body is reached after a native wrapper already `sub rsp`. A
+    /// `RUNTIME_FUNCTION` on this body would make IDA split it from the
+    /// wrapper; Hex-Rays then reports `function frame is wrong`.
+    pub reuse_guest_frame: bool,
 }
 
 /// Validate emitted machine code for structural correctness.
@@ -630,7 +671,11 @@ pub(crate) fn validate_emitted(
             // Negative displacements are outgoing arguments (above RSP) or the return
             // address. Positive go into the frame. The frame extent is
             // [0, frame_size + save_area]. Anything beyond that is suspicious.
-            let max = layout.frame_size as i64 + (layout.saves().len() * 8) as i64;
+            let max = if layout.frame_size == 0 {
+                0x10000
+            } else {
+                layout.frame_size as i64 + (layout.saves().len() * 8) as i64
+            };
             if disp < -256 || disp > max {
                 // -256 allows generous outgoing arg area without flagging; adjust if
                 // functions with many stack args trip this.

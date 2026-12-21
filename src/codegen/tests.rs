@@ -594,6 +594,79 @@ fn a_tail_call_to_a_retargeted_trampoline_names_the_body() {
     );
 }
 
+/// JumpText on a reused native frame must `jmp` the original epilogue. Inlining
+/// `mov rsp, r11; pop rbp; ret` splits the wrapper's frame (Hex-Rays BADFRAME).
+#[test]
+fn jump_text_on_an_existing_guest_frame_jumps_to_the_original_epilogue() {
+    let layout = FrameLayout::existing_guest(0, 0);
+    let alloc = Alloc {
+        segments: Vec::new(),
+        copies: Vec::new(),
+        slots: 0,
+    };
+    let dest = 0x180002059;
+    let b = SchedBlock {
+        id: BlockId {
+            handler: 0x1801e8380,
+            vip: None,
+        },
+        instrs: Vec::new(),
+        exits: vec![
+            (Reg::Rax, Operand::Imm(0)),
+            (Reg::Rbp, Operand::Frame(0x69)),
+            (Reg::Rsp, Operand::Entry(Reg::Rsp)),
+        ],
+        callee_set: Vec::new(),
+        control: None,
+        terminator: Terminator::JumpText(BlockId {
+            handler: dest,
+            vip: None,
+        }),
+        fused_cmp: None,
+    };
+    let moves = vec![
+        Move::Imm {
+            dst: Reg::Rax,
+            value: 0,
+        },
+        Move::Frame {
+            dst: Reg::Rbp,
+            offset: 0x69,
+        },
+    ];
+    let mut asm = CodeAssembler::new(64).expect("asm");
+    emit_terminator(
+        &mut asm,
+        &alloc,
+        &b,
+        &moves,
+        &HashMap::new(),
+        &layout,
+        None,
+        &CallRedirects::none(),
+        None,
+        (0, 0),
+    )
+    .expect("emit");
+    let bytes = asm.assemble(0x1801e8380).expect("assemble");
+    let text = disasm_bytes(&bytes, 0x1801e8380);
+    let joined = text.join(" ; ");
+    assert!(
+        joined.to_ascii_lowercase().contains("jmp")
+            && joined.to_ascii_lowercase().contains("180002059"),
+        "should jump to the original epilogue, got {text:?}"
+    );
+    assert!(
+        text.iter()
+            .all(|t| !t.contains("ret") && !t.contains("rbp") && !t.contains("r11")),
+        "must not copy the original epilogue into the recovered body, got {text:?}"
+    );
+    assert!(
+        text.iter().any(|t| t.contains("rax") || t.contains("eax")),
+        "return value in rax must still be materialized, got {text:?}"
+    );
+}
+
 fn seg(item: Item, reg: Reg) -> Segment {
     Segment {
         item,

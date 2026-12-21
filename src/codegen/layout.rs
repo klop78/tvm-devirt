@@ -286,6 +286,19 @@ impl FrameLayout {
         }
     }
 
+    /// Body is reached with the native prologue's RSP (CV E9 into VM). No
+    /// second `sub rsp`. `Frame(o)` is `[rsp+o]` at that RSP.
+    pub fn existing_guest(spill_slots: u32, stack_args: u32) -> Self {
+        FrameLayout {
+            frame_size: 0,
+            spill_slots,
+            shadow: 0,
+            saves: Vec::new(),
+            stack_args,
+            img: ImageRange::empty(),
+        }
+    }
+
     /// Displacement from current RSP of the slot preserving callee-saved `r`.
     pub fn save_disp(&self, r: Reg) -> Option<i64> {
         let i = self.saves.iter().position(|&s| s == r)?;
@@ -298,8 +311,9 @@ impl FrameLayout {
 
     /// Displacement from current RSP for a `Frame(o)` reference.
     pub fn frame_disp(&self, o: i64) -> i64 {
-        // Frame(o) is entry_rsp + o.  After sub rsp, N, rsp = entry_rsp - N.
-        // So the byte sits at (entry_rsp + o) - rsp = N + o.
+        // Frame(o) is frame-origin + o. After `sub rsp, N`, rsp = origin - N,
+        // so the byte is at N + o. When N is 0 the body already sits on the
+        // native prologue's RSP (CV write-devirt).
         self.frame_size as i64 + o
     }
 

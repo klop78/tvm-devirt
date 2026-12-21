@@ -213,15 +213,33 @@ pub(crate) fn emit_terminator(
             }
         }
         Terminator::JumpText(tgt) => {
-            // Guest `.text` after 3BE. Copy through `ret` or a transfer
-            // back into the VM; recovery never evaluates these bytes.
-            emit_moves(asm, &strip_rsp(moves), layout)?;
-            emit_restores(asm, layout)?;
-            if layout.frame_size > 0 {
-                asm.add(rsp, layout.frame_size as i32)?;
-            }
-            if !inline_text_island(asm, pe, tgt.handler, vm_range)? {
+            // Guest `.text` after 3BE. Recovery never evaluates these bytes.
+            if layout.frame_size == 0 {
+                // CV write-devirt: the native prologue still owns the frame.
+                // Copying the original `mov rsp, r11; pop rbp; ret` into the
+                // recovered body splits that frame mid-function (Hex-Rays
+                // `function frame is wrong`). Jump to the original epilogue
+                // instead; only ABI return registers are observable there.
+                const RET_REGS: [Reg; 2] = [Reg::Rax, Reg::Rdx];
+                let live_out: Vec<_> = moves
+                    .iter()
+                    .filter(|m| match m {
+                        Move::Set { dst, .. }
+                        | Move::Imm { dst, .. }
+                        | Move::Frame { dst, .. } => RET_REGS.contains(dst),
+                        Move::Swap { a, b } => RET_REGS.contains(a) || RET_REGS.contains(b),
+                    })
+                    .cloned()
+                    .collect();
+                emit_moves(asm, &live_out, layout)?;
                 asm.jmp(tgt.handler)?;
+            } else {
+                emit_moves(asm, &strip_rsp(moves), layout)?;
+                emit_restores(asm, layout)?;
+                asm.add(rsp, layout.frame_size as i32)?;
+                if !inline_text_island(asm, pe, tgt.handler, vm_range)? {
+                    asm.jmp(tgt.handler)?;
+                }
             }
         }
         Terminator::Adopted { taken, not_taken } => {
