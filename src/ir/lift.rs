@@ -1659,8 +1659,10 @@ impl<'a> Emulator<'a> {
     fn tos_plus_8_va(&mut self) -> Option<u64> {
         let sp = self.state.reg(Reg::Rsp);
         let c = self.arena.as_const(sp)?;
-        let addr = self.arena.constant(c, Width::W64);
-        let v = self.load(addr, Width::W64, 0);
+        let empty = |_: u64| None;
+        let v = self
+            .state
+            .load_concrete(&mut self.arena, c, Width::W64, empty)?;
         let v = self.substitute(v);
         self.arena.as_const(v)
     }
@@ -1722,7 +1724,9 @@ impl<'a> Emulator<'a> {
         let rsp = self.state.concrete_rsp(&self.arena);
         let args = self.call_arguments();
         let ret = self.clobber_call();
-        let target = target_va.map(|t| self.arena.constant(t, Width::W64));
+        // Keep a non-const dest (vtable load) so schedule can emit Indirect.
+        // IAT still uses import_slot; const executable dest stays Direct.
+        let target = Some(target_va.map_or(dest, |t| self.arena.constant(t, Width::W64)));
         self.push_event(Event::Call {
             target,
             site: ip,
@@ -2471,13 +2475,20 @@ impl<'a> Emulator<'a> {
                 let dest = self.pop(Width::W64, ip);
                 if inst.op_count() > 0 {
                     let n = inst.immediate16() as u64;
-                    let sp = self.state.reg(Reg::Rsp);
-                    let k = self.arena.constant(n, Width::W64);
-                    let sp = self.arena.bin(BinOp::Add, sp, k);
-                    self.state.set_reg(Reg::Rsp, sp);
+                    if n != 0 {
+                        let sp = self.state.reg(Reg::Rsp);
+                        let k = self.arena.constant(n, Width::W64);
+                        let sp = self.arena.bin(BinOp::Add, sp, k);
+                        self.state.set_reg(Reg::Rsp, sp);
+                    }
                 }
                 let dest = self.substitute(dest);
                 if self.ret_after_ctx_teardown(ip) {
+                    if let Some(t) = self.arena.as_const(dest) {
+                        if self.pe.is_executable(t) && !self.in_vm(t) {
+                            return Step::Stopped(Stop::JumpText { site: ip, dest: t });
+                        }
+                    }
                     return Step::Stopped(Stop::Return { site: ip, dest });
                 }
                 if let Some(t) = self.arena.as_const(dest) {
@@ -2501,8 +2512,13 @@ impl<'a> Emulator<'a> {
                 if self.is_guest_ret_callee(dest) {
                     return self.guest_call_via_ret(ip, dest);
                 }
-                // 15 GPR + one popfq, TOS in .text: stop; codegen copies the island.
+                // 15 GPR + one popfq. Resume at current TOS (planted TOS+8)
+                // in the VM section is a guest CALL via ret — callee may be
+                // a symbolic load. No VM resume + .text TOS is JumpText.
                 if self.ret_after_one_popfq_teardown(ip) {
+                    if self.tos_plus_8_is_vm_resume() {
+                        return self.guest_call_via_ret(ip, dest);
+                    }
                     if let Some(t) = self.arena.as_const(dest) {
                         if self.pe.is_executable(t) && !self.in_vm(t) {
                             return Step::Stopped(Stop::JumpText { site: ip, dest: t });
@@ -4131,6 +4147,26 @@ mod cv_ret_tests {
     }
 
     #[test]
+    fn a_ret_after_full_gpr_teardown_to_text_is_jump_text() {
+        let pe = pe_with_vm(&[0x90, 0xc3], TEARDOWN);
+        let mut emu = Emulator::with_vm_section(&pe, STACK, ".vlizer");
+        seed_stack(&mut emu, 20);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        let dest_addr = sp.wrapping_add(17 * 8);
+        let dest = emu.arena.constant(START, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, dest_addr, dest, Width::W64);
+        let vm = IMAGE_BASE + 0x2000;
+        let stop = emu.run(vm, 64);
+        assert!(
+            matches!(stop, Stop::JumpText { dest, .. } if dest == START),
+            "15+2 popfq TOS in .text is JumpText, got {stop:?}"
+        );
+        assert!(emu.events.iter().all(|e| !matches!(e, Event::Call { .. })));
+    }
+
+    #[test]
     fn a_ret_after_one_popfq_to_text_without_resume_is_jump_text() {
         let mut teardown = TEARDOWN.to_vec();
         let i = teardown.iter().position(|&b| b == 0x9d).unwrap();
@@ -4182,6 +4218,44 @@ mod cv_ret_tests {
         assert!(
             stores.contains(&(IMAGE_BASE + 0x2000)),
             "VM-body store must remain, got {stores:#x?}"
+        );
+    }
+
+    #[test]
+    fn a_ret_after_one_popfq_symbolic_dest_with_vm_resume_is_a_guest_call() {
+        let mut teardown = TEARDOWN.to_vec();
+        let i = teardown.iter().position(|&b| b == 0x9d).unwrap();
+        teardown.remove(i);
+        let pe = pe_with_vm(&[0x90, 0xc3], &teardown);
+        let mut emu = Emulator::with_vm_section(&pe, STACK, ".vlizer");
+        seed_stack(&mut emu, 20);
+        let rsp = emu.state.reg(Reg::Rsp);
+        let sp = emu.arena.as_const(rsp).unwrap();
+        let dest_addr = sp.wrapping_add(16 * 8);
+        let obj = emu.arena.opaque("obj", Width::W64);
+        let off = emu.arena.constant(0x5e8, Width::W64);
+        let slot = emu.arena.bin(BinOp::Add, obj, off);
+        let dest = emu.arena.load(slot, Width::W64);
+        let resume = IMAGE_BASE + 0x2040;
+        let resume_v = emu.arena.constant(resume, Width::W64);
+        emu.state
+            .store_concrete(&emu.arena, dest_addr, dest, Width::W64);
+        emu.state.store_concrete(
+            &emu.arena,
+            dest_addr.wrapping_add(8),
+            resume_v,
+            Width::W64,
+        );
+        let vm = IMAGE_BASE + 0x2000;
+        let stop = emu.run(vm, 64);
+        assert!(
+            emu.events.iter().any(|e| matches!(e, Event::Call { target: Some(_), import_slot: None, .. })),
+            "symbolic dest must keep Call.target, got {stop:?} events={:?}",
+            emu.events
+        );
+        assert!(
+            !matches!(stop, Stop::Return { .. }),
+            "must not Return, got {stop:?}"
         );
     }
 

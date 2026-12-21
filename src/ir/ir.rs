@@ -26,8 +26,8 @@ impl std::fmt::Display for BlockId {
 pub enum Terminator {
     /// Unconditional continuation to another virtual block.
     Jump(BlockId),
-    /// 15 GPR + one popfq, TOS in `.text`. Recovery stops; codegen copies
-    /// that island (or `jmp`s it) after tearing down its own frame.
+    /// 15 GPR + one or two popfq, TOS in `.text`. Recovery stops; codegen
+    /// copies that island (or `jmp`s it) after tearing down its own frame.
     /// Distinct from [`Terminator::Jump`] so fallthrough omission does not apply.
     JumpText(BlockId),
     /// Two-way branch recovered by pinning a flag bit.
