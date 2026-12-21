@@ -555,6 +555,17 @@ pub(crate) fn emit_instr(
         }
 
         Instr::Call { target, args } => {
+            // Park an indirect callee in R11 before ABI args clobber RCX/RDX/R8/R9.
+            if let CallTarget::Indirect(op) = target {
+                match resolve(alloc, op, pos) {
+                    Some(Loc::Reg(Reg::R11)) => {}
+                    Some(Loc::Reg(r)) => asm.mov(r11, qreg(r))?,
+                    Some(Loc::Spill(i)) => {
+                        asm.mov(r11, qword_ptr(rsp + layout.spill_disp(i) as i32))?;
+                    }
+                    None => {}
+                }
+            }
             emit_call_args(asm, alloc, args, pos, layout)?;
             emit_call(asm, alloc, target, pos, img, layout, redirect)?;
         }
@@ -1806,15 +1817,9 @@ pub(crate) fn emit_call(
             }
         }
         CallTarget::Indirect(op) => {
-            // Prefer the allocated register and reload spilled targets through R11.
+            // Callee was parked in R11 before emit_call_args.
             match resolve(alloc, op, pos) {
-                Some(Loc::Reg(r)) => asm.call(qreg(r))?,
-                Some(Loc::Spill(i)) => {
-                    // R11 is call-clobbered and never holds a value past a call
-                    // site, so it is always safe to use here.
-                    asm.mov(r11, qword_ptr(rsp + layout.spill_disp(i) as i32))?;
-                    asm.call(r11)?
-                }
+                Some(Loc::Reg(_)) | Some(Loc::Spill(_)) => asm.call(r11)?,
                 None => asm.int3()?,
             }
         }
