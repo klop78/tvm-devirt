@@ -178,9 +178,15 @@ pub fn write_devirt(
                 continue;
             }
             let real_va = devirt_base_va + probe as u64;
-            let Ok(out) =
-                codegen::emit_function_full(&p.cfg, &p.blocks, &p.allocs, real_va, pe, &redirect)
-            else {
+            let Ok(out) = codegen::emit_function_full_with(
+                &p.cfg,
+                &p.blocks,
+                &p.allocs,
+                real_va,
+                pe,
+                &redirect,
+                true,
+            ) else {
                 continue;
             };
             redirect.insert(p.entry_va, real_va);
@@ -208,9 +214,15 @@ pub fn write_devirt(
 
         emit_done += 1;
         let real_va = devirt_base_va + cursor as u64;
-        let out =
-            match codegen::emit_function_full(&p.cfg, &p.blocks, &p.allocs, real_va, pe, &redirect)
-            {
+        let out = match codegen::emit_function_full_with(
+            &p.cfg,
+            &p.blocks,
+            &p.allocs,
+            real_va,
+            pe,
+            &redirect,
+            true,
+        ) {
                 Ok(out) => out,
                 Err(e) => {
                     eprintln!(
@@ -224,8 +236,14 @@ pub fn write_devirt(
                 }
             };
 
-        let unwind_blob = codegen::unwind_info(&out.prologue);
-        unwind.push((cursor, unwind_blob));
+        // A reused native frame already has a RUNTIME_FUNCTION on the
+        // wrapper. A second, empty record on the recovered body makes IDA
+        // create a separate function whose leaf unwind disagrees with the
+        // wrapper's `sub rsp` (Hex-Rays: `function frame is wrong`).
+        if !out.reuse_guest_frame {
+            let unwind_blob = codegen::unwind_info(&out.prologue);
+            unwind.push((cursor, unwind_blob));
+        }
         let bytes = out.bytes;
         eprintln!(
             "  emit   [{emit_done:>width$}/{ready}] {:#x} -> {real_va:#x}: {} bytes",
@@ -393,6 +411,41 @@ pub fn write_devirt(
         }
         out[tramp_off] = 0xE9;
         write_u32_at(&mut out, tramp_off + 1, rel as i32 as u32);
+
+        // Encrypted leftover after the E9 used to be the VM body. IDA
+        // extends the wrapper through it (pdata EndAddress) and the junk
+        // wrecks SPD. Pad up to the original epilogue JumpText still needs.
+        let fill_lo = patch_va + 5;
+        let Some((_, fn_end)) = pe
+            .function_table()
+            .into_iter()
+            .find(|(b, e)| *b <= entry.trampoline_va && entry.trampoline_va < *e)
+        else {
+            continue;
+        };
+        // Only the gap before a JumpText epilogue. Wiping to pdata EndAddress
+        // would destroy that epilogue when no island dest was recovered.
+        let mut fill_hi = None;
+        for b in &prepared[idx].blocks {
+            if let ir::Terminator::JumpText(t) = &b.terminator {
+                if t.handler >= fill_lo && t.handler < fn_end {
+                    fill_hi = Some(fill_hi.map_or(t.handler, |h: u64| h.min(t.handler)));
+                }
+            }
+        }
+        let Some(mut fill_hi) = fill_hi else {
+            continue;
+        };
+        if let Some(s) = pe.section_for_va(fill_lo) {
+            let sec_end = pe.rva_to_va(s.virtual_address + s.raw_size);
+            fill_hi = fill_hi.min(sec_end);
+        }
+        let n = (fill_hi - fill_lo) as usize;
+        if tramp_off + 5 + n <= out.len() {
+            for b in &mut out[tramp_off + 5..tramp_off + 5 + n] {
+                *b = 0xCC;
+            }
+        }
     }
 
     // recompute the PE checksum over the fully-patched image.

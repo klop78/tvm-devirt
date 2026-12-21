@@ -80,8 +80,8 @@ pub fn cmd_write_devirt(
     );
     if report.pdata_added != report.retargeted {
         println!(
-            "    WARNING: {} functions retargeted but got only {} unwind records",
-            report.retargeted, report.pdata_added
+            "    {} recovered bodies reuse a native frame (no extra unwind record)",
+            report.retargeted.saturating_sub(report.pdata_added)
         );
     }
     println!(
