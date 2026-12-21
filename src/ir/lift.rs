@@ -185,6 +185,15 @@ pub enum Event {
 }
 
 impl Event {
+    fn site(&self) -> u64 {
+        match self {
+            Self::Store { site, .. }
+            | Self::Load { site, .. }
+            | Self::Boxed { site, .. }
+            | Self::Call { site, .. } => *site,
+        }
+    }
+
     /// Append every expression reference retained by this event.
     pub(crate) fn append_roots(&self, roots: &mut Vec<Ref>) {
         match self {
@@ -355,9 +364,8 @@ pub struct Emulator<'a> {
     /// re-enters the VM section (nested wrapper / CTX init).
     cv_ctx_pe_fold: bool,
     cv_in_vm: bool,
-    /// Guest-owned stack boundary at first RIP in the VM section (native
-    /// prologue already applied). `stack_base` remains the function-entry origin.
-    guest_rsp_floor: Option<u64>,
+    /// First VM-entry freeze of [`Self::stack_base`] already applied.
+    stack_base_frozen: bool,
     /// Last shift was `shl r, 3` (opcode index → table slot).
     cv_saw_shl3: bool,
     /// Nested FETCH probe: unresolved JCCs report NativeBranch instead of
@@ -472,7 +480,7 @@ impl<'a> Emulator<'a> {
             cv_ctx_size: None,
             cv_ctx_pe_fold: true,
             cv_in_vm: false,
-            guest_rsp_floor: None,
+            stack_base_frozen: false,
             cv_saw_shl3: false,
             cv_fetch_probe: false,
             stop_on_revisit: true,
@@ -506,6 +514,26 @@ impl<'a> Emulator<'a> {
 
     pub fn in_vm(&self, va: u64) -> bool {
         (self.vm_range.0..self.vm_range.1).contains(&va)
+    }
+
+    pub fn stack_base_is_frozen(&self) -> bool {
+        self.stack_base_frozen
+    }
+
+    /// Native wrapper instructions already ran: write-devirt keeps that
+    /// prologue. Recording those stores re-emits them at the post-`sub`
+    /// RSP and duplicates the frame Hex-Rays then rejects.
+    fn should_record_event(&self, site: u64) -> bool {
+        if self.vm_range.0 == self.vm_range.1 {
+            return true;
+        }
+        self.in_vm(site) || self.cv_in_vm || self.stack_base_frozen
+    }
+
+    fn push_event(&mut self, event: Event) {
+        if self.should_record_event(event.site()) {
+            self.events.push(event);
+        }
     }
 
     fn in_cv_ctx(&self, addr: u64) -> bool {
@@ -944,9 +972,8 @@ impl<'a> Emulator<'a> {
         addr < self.guest_stack_floor()
     }
 
-    /// The lowest address the guest itself can be using. Frozen at VM handoff
-    /// so interpreter spills below that RSP stay scratch; `stack_base` is only
-    /// the function-entry origin and is not reused after freeze.
+    /// Lowest guest-owned stack address: [`Self::stack_base`] after VM-entry freeze.
+    /// Context RSP may lower it (alloca); it must not raise it back to ABI entry.
     fn guest_stack_floor(&self) -> u64 {
         let from_ctx = self.guest_ctx.and_then(|base| {
             let layout = self.guest_layout.unwrap_or(LAYOUTS[0]);
@@ -954,8 +981,6 @@ impl<'a> Emulator<'a> {
             self.read_const_qword(slot)
                 .or_else(|| self.pinned_slot_value(slot))
         });
-        // The slot is only believed when it actually looks like a guest stack
-        // pointer: at or below the entry RSP, and outside VM's own context.
         let ctx_rsp = match from_ctx {
             Some(rsp)
                 if rsp <= self.stack_base
@@ -967,15 +992,9 @@ impl<'a> Emulator<'a> {
             }
             _ => None,
         };
-        if let Some(f) = self.guest_rsp_floor {
-            // Guest alloca after VM entry may lower the floor; missing/rejected
-            // context RSP must not reset to `stack_base`.
-            match ctx_rsp {
-                Some(rsp) if rsp <= f => rsp.min(f),
-                _ => f,
-            }
-        } else {
-            ctx_rsp.unwrap_or(self.stack_base)
+        match ctx_rsp {
+            Some(rsp) if rsp <= self.stack_base => rsp,
+            _ => self.stack_base,
         }
     }
 
@@ -1151,7 +1170,7 @@ impl<'a> Emulator<'a> {
                 self.unmapped_loads.push((site, a, width));
             }
             let region = self.region_of_addr(a);
-            self.events.push(Event::Load {
+            self.push_event(Event::Load {
                 addr,
                 value: v,
                 width,
@@ -1171,7 +1190,7 @@ impl<'a> Emulator<'a> {
         self.symbolic_loads.push((site, width));
         // A symbolic address is only a guest access if it is rooted in guest state. A guest load computes its address from guest registers, so the expression reaches a parameter or an entry register.
         let region = self.region_of_symbolic(addr);
-        self.events.push(Event::Load {
+        self.push_event(Event::Load {
             addr,
             value: v,
             width,
@@ -1233,7 +1252,7 @@ impl<'a> Emulator<'a> {
             };
             let v = self.arena.select(cand, v1, v0);
             let region = self.region_of_symbolic(addr);
-            self.events.push(Event::Load {
+            self.push_event(Event::Load {
                 addr,
                 value: v,
                 width,
@@ -1320,7 +1339,7 @@ impl<'a> Emulator<'a> {
             self.arena.note_concrete_store(a, width.bytes());
 
             let region = self.region_of_addr(a);
-            self.events.push(Event::Store {
+            self.push_event(Event::Store {
                 addr,
                 value,
                 width,
@@ -1333,7 +1352,7 @@ impl<'a> Emulator<'a> {
         self.arena.bump_mem_gen();
         self.arena.note_symbolic_store();
         let region = self.region_of_symbolic(addr);
-        self.events.push(Event::Store {
+        self.push_event(Event::Store {
             addr,
             value,
             width,
@@ -1703,8 +1722,9 @@ impl<'a> Emulator<'a> {
         let rsp = self.state.concrete_rsp(&self.arena);
         let args = self.call_arguments();
         let ret = self.clobber_call();
-        self.events.push(Event::Call {
-            target: target_va.map(|t| self.arena.constant(t, Width::W64)),
+        let target = target_va.map(|t| self.arena.constant(t, Width::W64));
+        self.push_event(Event::Call {
+            target,
             site: ip,
             rsp,
             import_slot: slot,
@@ -1758,12 +1778,13 @@ impl<'a> Emulator<'a> {
             self.cv_ctx_pe_fold = true;
             self.cv_saw_shl3 = false;
             self.observe_cv_ctx();
-            if self.guest_rsp_floor.is_none() {
+            if !self.stack_base_frozen {
                 if let Some(rsp) = self.arena.as_const(self.state.reg(Reg::Rsp)) {
                     if rsp <= self.stack_base
                         && rsp >= self.stack_base.saturating_sub(GUEST_FRAME_WINDOW)
                     {
-                        self.guest_rsp_floor = Some(rsp);
+                        self.stack_base = rsp;
+                        self.stack_base_frozen = true;
                     }
                 }
             }
@@ -2428,7 +2449,7 @@ impl<'a> Emulator<'a> {
                 // ABI clobbers.
                 let args = self.call_arguments();
                 let ret = self.clobber_call();
-                self.events.push(Event::Call {
+                self.push_event(Event::Call {
                     target: t,
                     site: ip,
                     rsp,
@@ -2711,7 +2732,7 @@ impl<'a> Emulator<'a> {
         // Effects first: the event carries the opaques this produces, so scheduling can
         // place them at the instruction rather than at their first reader.
         let defs = self.apply_boxed_effects(inst, inst.mnemonic(), writes_mem);
-        self.events.push(Event::Boxed {
+        self.push_event(Event::Boxed {
             site: ip,
             text,
             bytes,
@@ -4132,6 +4153,38 @@ mod cv_ret_tests {
         );
         assert!(emu.events.iter().all(|e| !matches!(e, Event::Call { .. })));
     }
+
+    #[test]
+    fn native_wrapper_stores_before_vm_entry_are_not_recorded() {
+        // mov [rsp+8], rbx ; jmp .vlizer
+        let mut text = vec![0x48, 0x89, 0x5c, 0x24, 0x08, 0xe9, 0, 0, 0, 0];
+        let jmp_at = 5u32;
+        let rel = 0x2000u32 - (0x1000 + jmp_at + 5);
+        text[6..10].copy_from_slice(&rel.to_le_bytes());
+        // mov qword [rsp+20h], 0 ; ret
+        let vm = [0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0, 0xc3];
+        let pe = pe_with_vm(&text, &vm);
+        let mut emu = Emulator::with_vm_section(&pe, STACK, ".vlizer");
+        let stop = emu.run(START, 16);
+        assert!(matches!(stop, Stop::Return { .. }), "got {stop:?}");
+        let stores: Vec<u64> = emu
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Store { site, .. } => Some(*site),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !stores.contains(&START),
+            "wrapper home-slot store must not be re-emitted, got {stores:#x?}"
+        );
+        assert!(
+            stores.contains(&(IMAGE_BASE + 0x2000)),
+            "VM-body store must remain, got {stores:#x?}"
+        );
+    }
+
     #[test]
     fn a_ret_after_one_popfq_with_two_executable_slots_is_a_guest_call() {
         let mut code = TEARDOWN.to_vec();

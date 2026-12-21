@@ -195,6 +195,7 @@ impl<'a> Explorer<'a> {
         let mut total_steps = 0usize;
         let mut timed_out = false;
         let mut unresolved = 0usize;
+        let mut stack_base = self.stack_base;
 
         let deadline = crate::ir::lift::RecoveryDeadline::starting_now(self.time_budget);
         let mut queue: Vec<Task> = vec![Task {
@@ -297,6 +298,9 @@ impl<'a> Explorer<'a> {
             let returning = matches!(stop, Stop::Return { .. } | Stop::JumpText { .. });
             let cost = task.emu.steps - before;
             total_steps += cost;
+            if task.emu.stack_base_is_frozen() {
+                stack_base = task.emu.stack_base;
+            }
 
             // Locate the context *before* taking the events. The entry block builds the context as it runs, so while those stores were being recorded there was no known VM region to compare them against and they were provisionally tagged as guest accesses.
             task.emu.locate_guest_context();
@@ -552,7 +556,7 @@ impl<'a> Explorer<'a> {
             unresolved,
             back_edges,
             trivial_phis_removed: 0,
-            stack_base: self.stack_base,
+            stack_base,
             vm_range: self.vm_range(),
         }
     }
