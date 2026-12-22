@@ -1542,6 +1542,12 @@ impl Arena {
                         }
                     }
                 }
+                // CV handler byte-split: `(x & ((1<<k)-1)) | ((x >> k) << k) == x`.
+                // The low And is not `x & ~((1<<k)-1)`, so the complementary-mask
+                // pair above never sees it.
+                if let Some(x) = self.byte_split_identity(a, b, width) {
+                    return Some(x);
+                }
                 // The same reconstruction, over conjunction factors rather than over a literal pair of `And` arms.
                 {
                     let (fa, ea) = self.and_factors(a);
@@ -1847,6 +1853,40 @@ impl Arena {
                 _ => return None,
             }
         }
+    }
+
+    /// `(x & ((1<<k)-1)) | ((x >> k) << k) == x`. CV handlers split a pointer
+    /// into the low `k` bits and the rest, then OR them back; the tree is not
+    /// `(x & c) | (x & ~c)`, so complementary-mask reconstruction misses it.
+    fn byte_split_identity(&mut self, a: Ref, b: Ref, width: Width) -> Option<Ref> {
+        for (lo, hi) in [(a, b), (b, a)] {
+            let Some((BinOp::And, x_lo, m)) = self.as_bin(lo) else {
+                continue;
+            };
+            let Some(c) = self.as_const(m) else {
+                continue;
+            };
+            if c == 0 || c >= width.mask() || (c & (c + 1)) != 0 {
+                continue;
+            }
+            let k = c.trailing_ones() as u64;
+            let Some((BinOp::Shl, shifted, sh_l)) = self.as_bin(hi) else {
+                continue;
+            };
+            if self.as_const(sh_l) != Some(k) {
+                continue;
+            }
+            let Some((BinOp::Shr, x_hi, sh_r)) = self.as_bin(shifted) else {
+                continue;
+            };
+            if self.as_const(sh_r) != Some(k) {
+                continue;
+            }
+            if x_lo == x_hi && self.width(x_lo) == width {
+                return Some(x_lo);
+            }
+        }
+        None
     }
 
     pub fn as_bin(&self, r: Ref) -> Option<(BinOp, Ref, Ref)> {
@@ -3457,6 +3497,20 @@ mod vmctx_addr_tests {
         let nt = a.not(t);
         let lo = a.bin(BinOp::And, nt, x);
         let hi = a.bin(BinOp::And, t, x);
+        let got = a.bin(BinOp::Or, lo, hi);
+        assert_eq!(got, x, "got {}", render(&a, got, 12));
+    }
+
+    /// CV vtable this: `(x & 0xff) | ((x >> 8) << 8) == x`.
+    #[test]
+    fn a_byte_split_or_rebuilds_the_pointer() {
+        let mut a = Arena::new();
+        let x = a.init_reg(Reg::Rax);
+        let ff = a.constant(0xff, Width::W64);
+        let eight = a.constant(8, Width::W64);
+        let lo = a.bin(BinOp::And, x, ff);
+        let shr = a.bin(BinOp::Shr, x, eight);
+        let hi = a.bin(BinOp::Shl, shr, eight);
         let got = a.bin(BinOp::Or, lo, hi);
         assert_eq!(got, x, "got {}", render(&a, got, 12));
     }
