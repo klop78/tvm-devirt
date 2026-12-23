@@ -2,7 +2,7 @@
 //! Separated from the recovery engine because the two have different audiences. 
 //! [`crate::vm::explore`] is the only thing that builds a [`Cfg`]; scheduling, register allocation, lowering and writeback only read one.
 
-use crate::ir::expr::{self, Arena, Ref};
+use crate::ir::expr::{self, Arena, Op, Ref};
 use crate::ir::lift::Event;
 use std::collections::{HashMap, HashSet};
 
@@ -162,10 +162,79 @@ impl Cfg {
         out
     }
 
+    /// Dominator sets, keyed by block. A block is dominated by itself plus the
+    /// intersection of its predecessors' dominators.
+    pub(crate) fn dominators(&self) -> HashMap<BlockId, HashSet<BlockId>> {
+        let all: HashSet<BlockId> = self.blocks.iter().map(|b| b.id).collect();
+        let mut dom: HashMap<BlockId, HashSet<BlockId>> = self
+            .blocks
+            .iter()
+            .map(|b| {
+                let init = if b.id == self.entry {
+                    HashSet::from([b.id])
+                } else {
+                    all.clone()
+                };
+                (b.id, init)
+            })
+            .collect();
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in &self.blocks {
+                if b.id == self.entry {
+                    continue;
+                }
+                let mut next: Option<HashSet<BlockId>> = None;
+                for p in &b.preds {
+                    let Some(pd) = dom.get(p) else { continue };
+                    next = Some(match next {
+                        None => pd.clone(),
+                        Some(acc) => acc.intersection(pd).copied().collect(),
+                    });
+                }
+                let mut next = next.unwrap_or_default();
+                next.insert(b.id);
+                if dom.get(&b.id) != Some(&next) {
+                    dom.insert(b.id, next);
+                    changed = true;
+                }
+            }
+        }
+        dom
+    }
+
+    /// Whether every `Param` leaf of `r` is owned by a block that dominates `at`.
+    fn param_leaves_dominated(
+        &self,
+        r: Ref,
+        at: BlockId,
+        dom: &HashMap<BlockId, HashSet<BlockId>>,
+        owner_of: &HashMap<expr::BlockRef, BlockId>,
+    ) -> bool {
+        expr::leaves(&self.arena, r).into_iter().all(|leaf| {
+            let Op::Param(owner, _) = self.arena.op(leaf) else {
+                return true;
+            };
+            owner_of
+                .get(owner)
+                .and_then(|oid| dom.get(&at).map(|d| d.contains(oid)))
+                .unwrap_or(false)
+        })
+    }
+
     /// Eliminate trivial phis, returning how many were removed. A phi is trivial when, ignoring edges that carry the parameter itself, all incoming values are the same: the parameter then *is* that value.
+    ///
+    /// The replacement must also be defined on every path to the phi. `phi(x,x,x) → x`
+    /// is only legal when every `Param` leaf of `x` is owned by a dominator of the
+    /// phi's block; otherwise the rewrite plants a use of a sibling join's parameter.
     pub fn simplify_phis(&mut self) -> usize {
         let mut removed = 0usize;
         loop {
+            let dom = self.dominators();
+            let owner_of: HashMap<expr::BlockRef, BlockId> =
+                self.blocks.iter().map(|b| (b.block_ref, b.id)).collect();
             let mut map: HashMap<Ref, Ref> = HashMap::new();
             for phi in self.phis() {
                 let mut vals: Vec<Ref> = phi
@@ -179,8 +248,11 @@ impl Cfg {
                 // Exactly one distinct non-self value. A phi with no incoming
                 // value at all is left alone: that means every predecessor failed
                 // to recover, and inventing a value would be a lie.
-                if let [only] = vals[..] {
-                    if only != phi.param {
+                if vals.len() == 1 {
+                    let only = vals[0];
+                    if only != phi.param
+                        && self.param_leaves_dominated(only, phi.block, &dom, &owner_of)
+                    {
                         map.insert(phi.param, only);
                     }
                 }
@@ -255,6 +327,100 @@ impl Cfg {
         }
     }
 
+    fn block_value_roots(b: &Block) -> Vec<Ref> {
+        let mut refs: Vec<Ref> = b.exit_regs.iter().map(|(_, v)| *v).collect();
+        for e in &b.events {
+            match e {
+                Event::Store { addr, value, .. } | Event::Load { addr, value, .. } => {
+                    refs.push(*addr);
+                    refs.push(*value);
+                }
+                Event::Call { target, args, .. } => {
+                    if let Some(t) = target {
+                        refs.push(*t);
+                    }
+                    refs.extend(args.iter().map(|(_, v)| *v));
+                }
+                Event::Boxed { .. } => {}
+            }
+        }
+        match &b.terminator {
+            Terminator::Branch { predicate, .. } => refs.push(*predicate),
+            Terminator::Switch { selector, .. } => refs.push(*selector),
+            Terminator::Return { dest } => refs.push(*dest),
+            _ => {}
+        }
+        refs
+    }
+
+    /// Rewrite a block's expressions, leaving its parameter list untouched.
+    fn rewrite_block_body(arena: &mut Arena, b: &mut Block, map: &HashMap<Ref, Ref>) {
+        for e in &mut b.events {
+            rewrite_event(arena, e, map);
+        }
+        for (_, v) in &mut b.exit_regs {
+            *v = arena.rewrite(*v, map);
+        }
+        match &mut b.terminator {
+            Terminator::Branch { predicate, .. } => {
+                *predicate = arena.rewrite(*predicate, map);
+            }
+            Terminator::Switch { selector, .. } => {
+                *selector = arena.rewrite(*selector, map);
+            }
+            Terminator::Return { dest } => *dest = arena.rewrite(*dest, map),
+            _ => {}
+        }
+    }
+
+    /// Replace uses of a parameter whose owner does not dominate the use with a
+    /// fresh parameter of this block. Join-only cuts leave live GPRs expressed as
+    /// an ancestor join's `Param`; those uses are not in SSA form and writeback
+    /// refuses them as `nondominating_params`.
+    pub fn recut_nondominating_params(&mut self) {
+        let dom = self.dominators();
+        let owner_of: HashMap<expr::BlockRef, BlockId> =
+            self.blocks.iter().map(|b| (b.block_ref, b.id)).collect();
+
+        for i in 0..self.blocks.len() {
+            let at = self.blocks[i].id;
+            let block_ref = self.blocks[i].block_ref;
+            let mut map: HashMap<Ref, Ref> = HashMap::new();
+            let mut extra: Vec<(crate::ir::expr::Reg, Ref)> = Vec::new();
+            let roots = Self::block_value_roots(&self.blocks[i]);
+            for r in roots {
+                for leaf in expr::leaves(&self.arena, r) {
+                    let Op::Param(owner, reg) = *self.arena.op(leaf) else {
+                        continue;
+                    };
+                    if extra.iter().any(|(_, p)| *p == leaf) || map.contains_key(&leaf) {
+                        continue;
+                    }
+                    if self.blocks[i].params.iter().any(|(_, p)| *p == leaf) {
+                        continue;
+                    }
+                    let dominates = owner_of
+                        .get(&owner)
+                        .and_then(|oid| dom.get(&at).map(|d| d.contains(oid)))
+                        .unwrap_or(false);
+                    if dominates {
+                        continue;
+                    }
+                    let local = self.arena.param(block_ref, reg);
+                    map.insert(leaf, local);
+                    extra.push((reg, local));
+                }
+            }
+            if map.is_empty() {
+                continue;
+            }
+            Self::rewrite_block_body(&mut self.arena, &mut self.blocks[i], &map);
+            self.blocks[i].params.extend(extra);
+            self.blocks[i].params.sort_by_key(|(r, _)| *r as u8);
+            self.blocks[i].params.dedup_by_key(|(r, _)| *r);
+        }
+    }
+
     pub fn successors(b: &Block) -> Vec<BlockId> {
         match &b.terminator {
             Terminator::Jump(t) => vec![*t],
@@ -319,5 +485,133 @@ fn rewrite_event(arena: &mut Arena, e: &mut Event, map: &HashMap<Ref, Ref>) {
             }
         }
         Event::Boxed { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod simplify_phis_tests {
+    use super::*;
+    use crate::ir::expr::{Arena, Op, Reg};
+
+    fn id(h: u64) -> BlockId {
+        BlockId {
+            handler: h,
+            vip: None,
+        }
+    }
+
+    fn blk(handler: u64, preds: Vec<BlockId>, term: Terminator) -> Block {
+        Block {
+            id: id(handler),
+            block_ref: expr::BlockRef(handler as u32),
+            params: Vec::new(),
+            events: Vec::new(),
+            from_vm_context: false,
+            exit_regs: Vec::new(),
+            terminator: term,
+            cost: 0,
+            preds,
+        }
+    }
+
+    fn diamond_with_predicate() -> Cfg {
+        let mut arena = Arena::default();
+        let pred = arena.init_reg(Reg::Rax);
+        let mut blocks = vec![
+            blk(
+                0,
+                vec![],
+                Terminator::Branch {
+                    predicate: pred,
+                    taken: id(1),
+                    not_taken: id(2),
+                },
+            ),
+            blk(1, vec![id(0)], Terminator::Jump(id(3))),
+            blk(2, vec![id(0)], Terminator::Jump(id(3))),
+            blk(
+                3,
+                vec![id(1), id(2)],
+                Terminator::TailCall { target: 0x1000 },
+            ),
+        ];
+        blocks.sort_by_key(|b| b.id);
+        Cfg {
+            entry: id(0),
+            arena,
+            blocks,
+            total_steps: 0,
+            unresolved: 0,
+            back_edges: Vec::new(),
+            trivial_phis_removed: 0,
+            timed_out: false,
+            stack_base: 0,
+            vm_range: (0, 0),
+        }
+    }
+
+    #[test]
+    fn trivial_phi_of_a_dominating_param_is_folded() {
+        let mut cfg = diamond_with_predicate();
+        let p0 = cfg.arena.param(expr::BlockRef(0), Reg::Rdi);
+        let p3 = cfg.arena.param(expr::BlockRef(3), Reg::Rdi);
+        for b in &mut cfg.blocks {
+            if b.id == id(1) || b.id == id(2) {
+                b.exit_regs = vec![(Reg::Rdi, p0)];
+            }
+            if b.id == id(3) {
+                b.params = vec![(Reg::Rdi, p3)];
+                b.exit_regs = vec![(Reg::Rdi, p3)];
+            }
+        }
+
+        assert_eq!(cfg.simplify_phis(), 1);
+        let join = cfg.blocks.iter().find(|b| b.id == id(3)).unwrap();
+        assert!(join.params.is_empty());
+        assert_eq!(join.exit_regs, vec![(Reg::Rdi, p0)]);
+    }
+
+    #[test]
+    fn trivial_phi_of_a_sibling_join_param_is_kept() {
+        // Both arms of the diamond forward block 1's parameter. The value is
+        // unique, but block 1 does not dominate the join, so folding would
+        // plant a use of b1.rdi on the path through block 2.
+        let mut cfg = diamond_with_predicate();
+        let p1 = cfg.arena.param(expr::BlockRef(1), Reg::Rdi);
+        let p3 = cfg.arena.param(expr::BlockRef(3), Reg::Rdi);
+        for b in &mut cfg.blocks {
+            if b.id == id(1) || b.id == id(2) {
+                b.exit_regs = vec![(Reg::Rdi, p1)];
+            }
+            if b.id == id(3) {
+                b.params = vec![(Reg::Rdi, p3)];
+                b.exit_regs = vec![(Reg::Rdi, p3)];
+            }
+        }
+
+        assert_eq!(cfg.simplify_phis(), 0);
+        let join = cfg.blocks.iter().find(|b| b.id == id(3)).unwrap();
+        assert_eq!(join.params, vec![(Reg::Rdi, p3)]);
+        match cfg.arena.op(join.exit_regs[0].1) {
+            Op::Param(owner, Reg::Rdi) => assert_eq!(*owner, expr::BlockRef(3)),
+            other => panic!("join rdi should stay a local param, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recut_replaces_a_sibling_param_use_with_a_local_one() {
+        let mut cfg = diamond_with_predicate();
+        let p1 = cfg.arena.param(expr::BlockRef(1), Reg::Rdi);
+        let two = cfg.blocks.iter_mut().find(|b| b.id == id(2)).unwrap();
+        two.exit_regs = vec![(Reg::Rdi, p1)];
+
+        cfg.recut_nondominating_params();
+        let two = cfg.blocks.iter().find(|b| b.id == id(2)).unwrap();
+        assert_eq!(two.params.len(), 1);
+        assert_eq!(two.params[0].0, Reg::Rdi);
+        match cfg.arena.op(two.exit_regs[0].1) {
+            Op::Param(owner, Reg::Rdi) => assert_eq!(*owner, expr::BlockRef(2)),
+            other => panic!("block 2 rdi should be a local param, got {other:?}"),
+        }
     }
 }

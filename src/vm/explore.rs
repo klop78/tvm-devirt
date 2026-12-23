@@ -163,6 +163,7 @@ impl<'a> Explorer<'a> {
         }
         let mut cfg = self.recover_pass_with(start, &joins, Some(&first), vip_slot);
         cfg.trivial_phis_removed = cfg.simplify_phis();
+        cfg.recut_nondominating_params();
         cfg.remove_dead_params();
         cfg
     }
@@ -1125,48 +1126,6 @@ impl CfgIssues {
     }
 }
 
-/// Dominator sets, keyed by block. Standard iterative fixed point: a block is dominated by itself plus the intersection of its predecessors' dominators.
-fn dominators(cfg: &Cfg) -> HashMap<BlockId, HashSet<BlockId>> {
-    let all: HashSet<BlockId> = cfg.blocks.iter().map(|b| b.id).collect();
-    let mut dom: HashMap<BlockId, HashSet<BlockId>> = cfg
-        .blocks
-        .iter()
-        .map(|b| {
-            let init = if b.id == cfg.entry {
-                HashSet::from([b.id])
-            } else {
-                all.clone()
-            };
-            (b.id, init)
-        })
-        .collect();
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in &cfg.blocks {
-            if b.id == cfg.entry {
-                continue;
-            }
-            let mut next: Option<HashSet<BlockId>> = None;
-            for p in &b.preds {
-                let Some(pd) = dom.get(p) else { continue };
-                next = Some(match next {
-                    None => pd.clone(),
-                    Some(acc) => acc.intersection(pd).copied().collect(),
-                });
-            }
-            let mut next = next.unwrap_or_default();
-            next.insert(b.id);
-            if dom.get(&b.id) != Some(&next) {
-                dom.insert(b.id, next);
-                changed = true;
-            }
-        }
-    }
-    dom
-}
-
 /// Check a recovered CFG against its structural invariants. Whether adopting a concrete-pass terminator would describe the whole block. Adoption takes the terminator from one pass and the events from another, so it is only coherent when both passes ran the same instructions.
 fn adoption_covers_the_block(steps_this_pass: usize, steps_concrete_pass: usize) -> bool {
     steps_this_pass >= steps_concrete_pass
@@ -1256,7 +1215,7 @@ fn polling_cycle_blocks(
 pub fn validate(cfg: &Cfg) -> CfgIssues {
     let mut issues = CfgIssues::default();
     let known: HashSet<BlockId> = cfg.blocks.iter().map(|b| b.id).collect();
-    let dom = dominators(cfg);
+    let dom = cfg.dominators();
     let owner_of: HashMap<expr::BlockRef, BlockId> =
         cfg.blocks.iter().map(|b| (b.block_ref, b.id)).collect();
 
