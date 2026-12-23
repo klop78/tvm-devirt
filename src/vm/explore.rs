@@ -149,6 +149,9 @@ impl<'a> Explorer<'a> {
         // reported, and `adopt_known` would match nothing.
         let vip_slot = {
             let mut probe = Emulator::with_vm_section(self.pe, self.stack_base, &self.vm_section);
+            probe.deadline = Some(crate::ir::lift::RecoveryDeadline::starting_now(
+                self.time_budget,
+            ));
             probe.discover_vip_slot(start, Self::VIP_PROBE_STEPS)
         };
         let first = self.recover_pass(start, &HashSet::new(), vip_slot);
