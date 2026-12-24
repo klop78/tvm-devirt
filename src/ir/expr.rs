@@ -1784,6 +1784,21 @@ impl Arena {
                         }
                     }
                 }
+                // (x ^ a) ^ (x ^ b) == a ^ b
+                //
+                // Stack pivot `xor rax,[rsp]; xor [rsp],rax` leaves both sides as
+                // `cookie ^ imm`. The existing `u ^ (u ^ c)` rule needs a bare `u`.
+                if let (Some((BinOp::Xor, x1, a1)), Some((BinOp::Xor, x2, b1))) =
+                    (self.as_bin(a), self.as_bin(b))
+                {
+                    for (l, r) in [(x1, a1), (a1, x1)] {
+                        for (p, q) in [(x2, b1), (b1, x2)] {
+                            if l == p {
+                                return Some(self.bin(BinOp::Xor, r, q));
+                            }
+                        }
+                    }
+                }
                 None
             }
 
@@ -2779,6 +2794,24 @@ mod tests {
         let inner = a.bin(BinOp::Xor, u, kc);
         let got = a.bin(BinOp::Xor, u, inner);
         assert_eq!(a.as_const(got), Some(0x70), "got {}", render(&a, got, 8));
+    }
+
+    #[test]
+    fn xor_cancels_shared_operand_between_two_xors() {
+        // (x ^ a) ^ (x ^ b) == a ^ b
+        let mut a = Arena::default();
+        let x = a.init_reg(Reg::Rax);
+        let c1 = a.constant(0x7ffffffefd08, Width::W64);
+        let c2 = a.constant(0x1f8, Width::W64);
+        let lhs = a.bin(BinOp::Xor, x, c1);
+        let rhs = a.bin(BinOp::Xor, x, c2);
+        let got = a.bin(BinOp::Xor, lhs, rhs);
+        assert_eq!(
+            a.as_const(got),
+            Some(0x7ffffffefd08 ^ 0x1f8),
+            "got {}",
+            render(&a, got, 8)
+        );
     }
 
     #[test]
