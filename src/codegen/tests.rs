@@ -511,6 +511,47 @@ fn a_direct_call_to_a_retargeted_trampoline_names_the_body() {
     );
 }
 
+/// Vtable Indirect keeps the slot in the memory operand: `call [rax+disp]`.
+#[test]
+fn a_vtable_indirect_call_uses_mem_operand_not_r11() {
+    let vt = ValId(0);
+    let instr = Instr::Call {
+        target: CallTarget::Indirect {
+            addr: Operand::Val(vt),
+            disp: 0x5E8,
+        },
+        args: vec![
+            (Reg::Rcx, Operand::Entry(Reg::Rcx)),
+            (Reg::Rdx, Operand::Imm(0)),
+        ],
+    };
+    let text = emit_one(
+        &instr,
+        vec![
+            Segment {
+                item: Item::Val(vt),
+                start: 0,
+                end: 1,
+                loc: Loc::Reg(Reg::Rax),
+            },
+            Segment {
+                item: Item::Entry(Reg::Rcx),
+                start: 0,
+                end: 1,
+                loc: Loc::Reg(Reg::Rcx),
+            },
+        ],
+    );
+    assert!(
+        text.iter().any(|t| t.contains("call") && t.contains("5E8")),
+        "expected call [rax+5E8h], got {text:?}"
+    );
+    assert!(
+        text.iter().all(|t| !t.contains("r11")),
+        "vtable call must not park in r11, got {text:?}"
+    );
+}
+
 /// A direct call to an address with no redirect is left exactly as recovered. Functions that were never virtualized, and those whose recovery did not finish and so keep their original trampoline, must still be called at the address recovery produced.
 #[test]
 fn a_direct_call_with_no_redirect_is_unchanged() {

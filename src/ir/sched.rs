@@ -158,7 +158,10 @@ pub enum CastKind {
 #[derive(Debug, Clone, Copy)]
 pub enum CallTarget {
     Direct(u64),
-    Indirect(Operand),
+    /// Call through `[addr + disp]`. Vtable: `addr` is the table, `disp` the slot.
+    /// A bare function pointer is `disp == 0` with `addr` already the pointer value
+    /// (not a load); emit parks that in r11.
+    Indirect { addr: Operand, disp: i64 },
     /// A call through an import address table slot. The slot address is the static
     /// answer: the qword in it is an unbound hint the loader overwrites, so there is
     /// no callee address in the file to name.
@@ -812,7 +815,7 @@ fn entry_read_widths(
             }
             // Argument registers and an indirect target are full-width reads.
             Instr::Call { target, args } => {
-                if let CallTarget::Indirect(t) = target {
+                if let CallTarget::Indirect { addr: t, .. } = target {
                     note(t, 64);
                 }
                 for (_, x) in args {
@@ -1121,7 +1124,19 @@ fn schedule_block(cfg: &Cfg, b: &Block) -> SchedBlock {
                     (_, Some(slot)) => CallTarget::Import { slot: *slot },
                     (Some(t), None) => match cfg.arena.as_const(*t) {
                         Some(a) => CallTarget::Direct(a),
-                        None => CallTarget::Indirect(s.value(*t)),
+                        None => match cfg.arena.op(*t) {
+                            Op::Load(addr, _) => {
+                                let (base, disp) = peel_addr_disp(&cfg.arena, *addr);
+                                CallTarget::Indirect {
+                                    addr: s.value(base),
+                                    disp,
+                                }
+                            }
+                            _ => CallTarget::Indirect {
+                                addr: s.value(*t),
+                                disp: 0,
+                            },
+                        },
                     },
                     // The callee could not be determined at all. `site` is the
                     // address of the calling instruction inside the VM handler, not
@@ -1417,7 +1432,7 @@ fn each_operand(i: &Instr, f: &mut impl FnMut(&Operand)) {
             f(b);
         }
         Instr::Call { target, args } => {
-            if let CallTarget::Indirect(t) = target {
+            if let CallTarget::Indirect { addr: t, .. } = target {
                 f(t);
             }
             for (_, a) in args {
@@ -1456,7 +1471,7 @@ fn each_operand_mut(i: &mut Instr, f: &mut impl FnMut(&mut Operand)) {
             f(b);
         }
         Instr::Call { target, args } => {
-            if let CallTarget::Indirect(t) = target {
+            if let CallTarget::Indirect { addr: t, .. } = target {
                 f(t);
             }
             for (_, a) in args {
@@ -1555,7 +1570,7 @@ pub fn frame_extent(b: &SchedBlock) -> Option<(i64, i64)> {
                 note(value);
             }
             Instr::Call { target, args } => {
-                if let CallTarget::Indirect(t) = target {
+                if let CallTarget::Indirect { addr: t, .. } = target {
                     note(t);
                 }
                 for (_, a) in args {
@@ -1572,6 +1587,31 @@ pub fn frame_extent(b: &SchedBlock) -> Option<(i64, i64)> {
         note(c);
     }
     lo.zip(hi)
+}
+
+/// Peel `addr + const` (and nested adds) into `(base, disp)` for a vtable slot.
+fn peel_addr_disp(arena: &Arena, addr: Ref) -> (Ref, i64) {
+    let mut base = addr;
+    let mut disp: i64 = 0;
+    loop {
+        let Some((BinOp::Add, x, y)) = arena.as_bin(base) else {
+            break;
+        };
+        let (var, c) = match (arena.as_const(x), arena.as_const(y)) {
+            (Some(c), None) => (y, c),
+            (None, Some(c)) => (x, c),
+            _ => break,
+        };
+        let Some(total) = disp.checked_add(c as i64) else {
+            break;
+        };
+        if total < i32::MIN as i64 || total > i32::MAX as i64 {
+            break;
+        }
+        disp = total;
+        base = var;
+    }
+    (base, disp)
 }
 
 pub fn fold_addressing(b: &mut SchedBlock) -> usize {
@@ -1599,6 +1639,10 @@ pub fn fold_addressing(b: &mut SchedBlock) -> usize {
     for instr in &mut b.instrs {
         let (addr, disp) = match instr {
             Instr::Load { addr, disp, .. } | Instr::Store { addr, disp, .. } => (addr, disp),
+            Instr::Call {
+                target: CallTarget::Indirect { addr, disp },
+                ..
+            } => (addr, disp),
             _ => continue,
         };
         let Operand::Val(v) = *addr else { continue };
@@ -1785,7 +1829,7 @@ pub fn analyze_frame_escapes(blocks: &[SchedBlock]) -> FrameEscapes {
                     }
                 }
                 Instr::Call { target, args } => {
-                    if let CallTarget::Indirect(v) = target {
+                    if let CallTarget::Indirect { addr: v, .. } = target {
                         leak(v);
                     }
                     for (_, a) in args {
@@ -2078,7 +2122,7 @@ pub fn eliminate_dead_with(b: &mut SchedBlock, escapes: &FrameEscapes) -> usize 
                 note(value);
             }
             Instr::Call { target, args } => {
-                if let CallTarget::Indirect(v) = target {
+                if let CallTarget::Indirect { addr: v, .. } = target {
                     note(v);
                 }
                 // Argument values are used by the call, so they must stay live.
@@ -2282,7 +2326,9 @@ fn render_instr(i: &Instr) -> String {
         Instr::Call { target, args } => {
             let t = match target {
                 CallTarget::Direct(a) => format!("call {a:#x}"),
-                CallTarget::Indirect(v) => format!("call [{}]", o(*v)),
+                CallTarget::Indirect { addr, disp } => {
+                    format!("call [{}]", mem(o(*addr), *disp))
+                }
                 CallTarget::Import { slot } => format!("call import [{slot:#x}]"),
                 CallTarget::Unknown { site } => format!("call <unrecovered> @{site:#x}"),
             };

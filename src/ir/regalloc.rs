@@ -268,7 +268,7 @@ fn used(i: &Instr) -> Vec<ValId> {
             push(value);
         }
         Instr::Call { target, args } => {
-            if let CallTarget::Indirect(t) = target {
+            if let CallTarget::Indirect { addr: t, .. } = target {
                 push(t);
             }
             // Argument values are read by the call and must stay live until it.
@@ -443,7 +443,7 @@ fn entry_regs_read(i: &Instr) -> Vec<Reg> {
             push(value);
         }
         Instr::Call { target, args } => {
-            if let CallTarget::Indirect(t) = target {
+            if let CallTarget::Indirect { addr: t, .. } = target {
                 push(t);
             }
             // Argument values are read by the call and must stay live until it.

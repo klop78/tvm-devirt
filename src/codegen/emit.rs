@@ -555,15 +555,19 @@ pub(crate) fn emit_instr(
         }
 
         Instr::Call { target, args } => {
-            // Park an indirect callee in R11 before ABI args clobber RCX/RDX/R8/R9.
-            if let CallTarget::Indirect(op) = target {
-                match resolve(alloc, op, pos) {
-                    Some(Loc::Reg(Reg::R11)) => {}
-                    Some(Loc::Reg(r)) => asm.mov(r11, qreg(r))?,
-                    Some(Loc::Spill(i)) => {
-                        asm.mov(r11, qword_ptr(rsp + layout.spill_disp(i) as i32))?;
+            // Bare fn-ptr (`disp == 0`): park in R11 so ABI args cannot clobber it.
+            // Vtable (`disp != 0`): keep the table in a non-arg register and
+            // `call [reg+disp]` after args (MSVC virtual-call shape).
+            if let CallTarget::Indirect { addr, disp } = target {
+                if *disp == 0 {
+                    match resolve(alloc, addr, pos) {
+                        Some(Loc::Reg(Reg::R11)) => {}
+                        Some(Loc::Reg(r)) => asm.mov(r11, qreg(r))?,
+                        Some(Loc::Spill(i)) => {
+                            asm.mov(r11, qword_ptr(rsp + layout.spill_disp(i) as i32))?;
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
             }
             emit_call_args(asm, alloc, args, pos, layout)?;
@@ -1791,6 +1795,49 @@ pub(crate) fn emit_call_args(
     Ok(())
 }
 
+/// `call qword ptr [base + disp]` after ABI args. If the vtable sits in an
+/// argument register, move it to RAX first (not RCX/RDX/R8/R9).
+fn emit_call_mem(
+    asm: &mut CodeAssembler,
+    alloc: &Alloc,
+    addr: &Operand,
+    disp: i64,
+    pos: usize,
+    layout: &FrameLayout,
+) -> Result<()> {
+    let d32 = i32::try_from(disp).unwrap_or(0);
+    let in_arg = |r: Reg| matches!(r, Reg::Rcx | Reg::Rdx | Reg::R8 | Reg::R9);
+    let base = match resolve(alloc, addr, pos) {
+        Some(Loc::Reg(r)) if !in_arg(r) => r,
+        Some(Loc::Reg(r)) => {
+            asm.mov(rax, qreg(r))?;
+            Reg::Rax
+        }
+        Some(Loc::Spill(i)) => {
+            asm.mov(rax, qword_ptr(rsp + layout.spill_disp(i) as i32))?;
+            Reg::Rax
+        }
+        None => {
+            match addr {
+                Operand::Imm(c) => {
+                    asm.mov(rax, *c as i64)?;
+                    Reg::Rax
+                }
+                Operand::Frame(o) => {
+                    asm.lea(rax, qword_ptr(rsp + layout.frame_disp(*o) as i32))?;
+                    Reg::Rax
+                }
+                _ => {
+                    asm.int3()?;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    asm.call(qword_ptr(qreg(base) + d32))?;
+    Ok(())
+}
+
 pub(crate) fn emit_call(
     asm: &mut CodeAssembler,
     alloc: &Alloc,
@@ -1816,11 +1863,15 @@ pub(crate) fn emit_call(
                 asm.call(qword_ptr(r11))?;
             }
         }
-        CallTarget::Indirect(op) => {
-            // Callee was parked in R11 before emit_call_args.
-            match resolve(alloc, op, pos) {
-                Some(Loc::Reg(_)) | Some(Loc::Spill(_)) => asm.call(r11)?,
-                None => asm.int3()?,
+        CallTarget::Indirect { addr, disp } => {
+            if *disp == 0 {
+                // Bare fn-ptr parked in R11 before emit_call_args.
+                match resolve(alloc, addr, pos) {
+                    Some(Loc::Reg(_)) | Some(Loc::Spill(_)) => asm.call(r11)?,
+                    None => asm.int3()?,
+                }
+            } else {
+                emit_call_mem(asm, alloc, addr, *disp, pos, layout)?;
             }
         }
         CallTarget::Unknown { .. } => {
