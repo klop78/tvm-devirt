@@ -448,7 +448,10 @@ pub fn schedule_counted(cfg: &Cfg) -> (Vec<SchedBlock>, usize) {
     }
     merge_identical_returns(&mut out);
     thread_empty_jumps(&mut out, cfg.vm_range);
-    let out = drop_unreachable(out);
+    let mut out = drop_unreachable(out, cfg.entry);
+    if let Some(i) = out.iter().position(|b| b.id == cfg.entry) {
+        out.swap(0, i);
+    }
     (out, removed)
 }
 
@@ -472,10 +475,10 @@ fn successors_of(t: &crate::ir::Terminator) -> Vec<crate::ir::BlockId> {
 }
 
 /// Drop blocks no longer reachable from the entry. [`thread_empty_jumps`] retargets edges around blocks that do nothing, which leaves those blocks with no predecessors. The entry block is always kept, since it is the function's only entry point.
-fn drop_unreachable(blocks: Vec<SchedBlock>) -> Vec<SchedBlock> {
-    let Some(entry) = blocks.first().map(|b| b.id) else {
+fn drop_unreachable(blocks: Vec<SchedBlock>, entry: crate::ir::BlockId) -> Vec<SchedBlock> {
+    if blocks.is_empty() {
         return blocks;
-    };
+    }
     let by_id: HashMap<_, _> = blocks.iter().map(|b| (b.id, b)).collect();
     let mut seen = HashSet::new();
     let mut stack = vec![entry];
@@ -3229,7 +3232,7 @@ mod tests {
             "the entry must jump straight past both empty blocks, got {:?}",
             threaded[0].terminator
         );
-        let kept = drop_unreachable(threaded);
+        let kept = drop_unreachable(threaded, bid(0x10));
         assert_eq!(
             kept.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![bid(0x10), bid(0x40)],
