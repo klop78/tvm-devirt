@@ -370,7 +370,7 @@ pub struct Emulator<'a> {
     cv_saw_shl3: bool,
     /// Nested FETCH probe: unresolved JCCs report NativeBranch instead of
     /// probing again (would recurse).
-    cv_fetch_probe: bool,
+    pub(crate) cv_fetch_probe: bool,
     /// Whether reaching an already-recovered block entry stops evaluation.
     pub stop_on_revisit: bool,
     /// Identities of already-recovered blocks, as (handler, VIP) pairs. Reaching one again is a loop back edge. The VIP component is essential: Tencent VM shares handlers, so the same `.tvm0` address is entered many times at different points in the bytecode program.
@@ -2392,9 +2392,18 @@ impl<'a> Emulator<'a> {
                             fall_emu.apply_pins_to_regs();
                             let taken_stub = taken_emu.run_to_dispatch(target, FETCH_PROBE);
                             let fall_stub = fall_emu.run_to_dispatch(next, FETCH_PROBE);
+                            let opaque_cond = crate::ir::expr::leaves(&self.arena, cond)
+                                .into_iter()
+                                .any(|leaf| {
+                                    matches!(
+                                        self.arena.op(leaf),
+                                        crate::ir::expr::Op::Opaque("call_ret" | "clobbered", _)
+                                    )
+                                });
                             match (taken_stub, fall_stub) {
                                 (Some(t), Some(f))
-                                    if t == f
+                                    if !opaque_cond
+                                        && t == f
                                         && taken_emu.current_vip().is_some()
                                         && taken_emu.current_vip()
                                             == fall_emu.current_vip() =>
@@ -2605,7 +2614,7 @@ impl<'a> Emulator<'a> {
     /// Run from `resume` until the next handler FETCH. Guest edges diverge at
     /// FETCH, not at a mid-handler JCC: an in-body JCC that both sides FETCH
     /// through the same stub is the handler's own control.
-    fn run_to_dispatch(&mut self, resume: u64, budget: usize) -> Option<u64> {
+    pub(crate) fn run_to_dispatch(&mut self, resume: u64, budget: usize) -> Option<u64> {
         self.stop_on_revisit = false;
         self.cv_fetch_probe = true;
         let before = self.dispatches.len();
