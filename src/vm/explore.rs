@@ -362,14 +362,29 @@ impl<'a> Explorer<'a> {
                     f_not.pins.push((predicate, 0));
                     f_not.apply_pins_to_regs();
 
-                    let id_t = BlockId {
+                    let mut id_t = BlockId {
                         handler: taken,
                         vip: f_taken.current_vip(),
                     };
-                    let id_n = BlockId {
+                    let mut id_n = BlockId {
                         handler: not_taken,
                         vip: f_not.current_vip(),
                     };
+                    // Same-VIP opaque forks often resume one guest body at two
+                    // RIPs. Identity is the first non-IAT constant call (IAT is
+                    // prefix: wait/protect). Matching helpers share a block.
+                    join_same_vip_guest_body(
+                        &task.emu.arena,
+                        predicate,
+                        task.id.handler,
+                        task.id.vip,
+                        &mut f_taken,
+                        &mut f_not,
+                        taken,
+                        not_taken,
+                        &mut id_t,
+                        &mut id_n,
+                    );
                     queue.push(Task {
                         emu: f_taken,
                         resume: taken,
@@ -1308,7 +1323,7 @@ pub fn validate(cfg: &Cfg) -> CfgIssues {
         match &b.terminator {
             Terminator::Branch {
                 taken, not_taken, ..
-            } if taken == not_taken => {
+            } if taken == not_taken && *taken == b.id => {
                 issues.degenerate_branches.push(b.id);
             }
             Terminator::Switch { targets, .. } => {
@@ -1370,6 +1385,139 @@ pub fn validate(cfg: &Cfg) -> CfgIssues {
         issues.dead_params += b.params.iter().filter(|(_, p)| !used.contains(p)).count();
     }
     issues
+}
+
+const JOIN_PROBE: usize = 16_384;
+
+fn is_iat_va(pe: &PeFile, va: u64) -> bool {
+    pe.imports().iter().any(|(slot, _, _)| *slot == va)
+}
+
+fn is_image_helper(pe: &PeFile, va: u64) -> bool {
+    !is_iat_va(pe, va) && pe.va_to_rva(va).is_some()
+}
+
+/// First in-image constant call, optionally skipping `skip` once (the
+/// call that is the current body, so a later identical helper is a new
+/// segment).
+fn first_image_helper_skip(
+    emu: &mut Emulator<'_>,
+    resume: u64,
+    skip: Option<u64>,
+) -> Option<u64> {
+    let mut work: Vec<(Emulator<'_>, u64, bool)> = vec![(emu.clone(), resume, false)];
+    let mut steps = 0usize;
+    while let Some((mut probe, mut ip, mut skipped)) = work.pop() {
+        probe.cv_fetch_probe = true;
+        while steps < JOIN_PROBE {
+            steps += 1;
+            let n = probe.events.len();
+            match probe.step(ip) {
+                crate::ir::lift::Step::Next(next) => ip = next,
+                crate::ir::lift::Step::Stopped(crate::ir::lift::Stop::NativeBranch {
+                    taken,
+                    not_taken,
+                    ..
+                }) => {
+                    if work.len() < 8 {
+                        work.push((probe.clone(), taken, skipped));
+                    }
+                    ip = not_taken;
+                }
+                crate::ir::lift::Step::Stopped(_) => break,
+            }
+            for e in &probe.events[n..] {
+                if let Event::Call { target, .. } = e {
+                    if let Some(t) = target.and_then(|r| probe.arena.as_const(r)) {
+                        if is_image_helper(probe.pe, t) {
+                            if skip == Some(t) && !skipped {
+                                skipped = true;
+                                continue;
+                            }
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_image_helper(emu: &mut Emulator<'_>, resume: u64) -> Option<u64> {
+    first_image_helper_skip(emu, resume, None)
+}
+
+fn pred_is_opaque_call(arena: &crate::ir::expr::Arena, pred: Ref) -> bool {
+    crate::ir::expr::leaves(arena, pred).into_iter().any(|leaf| {
+        matches!(
+            arena.op(leaf),
+            crate::ir::expr::Op::Opaque("call_ret" | "clobbered", _)
+        )
+    })
+}
+
+fn join_same_vip_guest_body(
+    arena: &crate::ir::expr::Arena,
+    predicate: Ref,
+    current_handler: u64,
+    current_vip: Option<u64>,
+    taken_emu: &mut Emulator<'_>,
+    not_emu: &mut Emulator<'_>,
+    taken: u64,
+    not_taken: u64,
+    id_t: &mut BlockId,
+    id_n: &mut BlockId,
+) {
+    if !pred_is_opaque_call(arena, predicate) {
+        return;
+    }
+
+    let ht = first_image_helper(taken_emu, taken);
+    let hn = first_image_helper(not_emu, not_taken);
+    let helper = match (ht, hn) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        _ => None,
+    };
+
+    // Successor VIP after FETCH: a change means a new bytecode segment.
+    let mut t_probe = taken_emu.clone();
+    let _ = t_probe.run_to_dispatch(taken, JOIN_PROBE);
+    let mut n_probe = not_emu.clone();
+    let _ = n_probe.run_to_dispatch(not_taken, JOIN_PROBE);
+    let vip_t = t_probe.current_vip();
+    let vip_n = n_probe.current_vip();
+    let vip_moved = vip_t.is_some()
+        && vip_t == vip_n
+        && vip_t != current_vip;
+
+    if vip_moved && helper == Some(current_handler) {
+        let h = helper.unwrap_or(not_taken);
+        id_t.handler = h;
+        id_n.handler = h;
+        id_t.vip = vip_t;
+        id_n.vip = vip_n;
+        return;
+    }
+
+    // Same VIP: first entry into a helper body (wait vs already-loaded).
+    if id_t.vip.is_none() || id_t.vip != id_n.vip {
+        return;
+    }
+    let Some(helper) = helper else {
+        return;
+    };
+    if current_handler == helper {
+        return;
+    }
+    if ht == Some(helper) {
+        id_t.handler = helper;
+    }
+    if hn == Some(helper) {
+        id_n.handler = helper;
+    }
 }
 
 #[cfg(test)]
